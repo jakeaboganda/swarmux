@@ -1,0 +1,22 @@
+[package]
+name = "swarmux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+fastrand = "2.5.0"
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
+swarmux-proto = { version = "0.1.0", path = "../swarmux-proto" }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+
+[dev-dependencies]
+swarmuxd = { path = "../swarmuxd" }
+
+[[bin]]
+name = "swarmux"
+path = "src/main.rs"

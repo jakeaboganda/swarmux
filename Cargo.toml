@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/swarmux-proto", "crates/swarmuxd"]
+members = ["crates/swarmux-proto", "crates/swarmuxd", "crates/swarmux"]
 
 [workspace.package]
 version = "0.1.0"
