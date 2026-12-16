@@ -1,0 +1,27 @@
+# Copy to swarmux.toml and run `swarmux`. Paths are relative to this file.
+
+[orchestrator]
+name = "laptop"                 # announced to nodes and written to the audit log
+cert = "pki/laptop.pem"
+key = "pki/laptop.key"
+ca = "pki/ca.pem"
+# state_dir = "state"           # default: ~/.local/state/swarmux
+# offline_input = "discard"     # or "queue": hold keystrokes until the node is back
+# audit_input = "metadata"      # or "full": also record the typed text
+
+[[node]]
+name = "node-a"                 # must match the node's certificate
+addr = "10.0.0.5:7422"
+
+[[node]]
+name = "node-b"
+addr = "gpu-box.internal:7422"
+
+[profile.shell]
+command = ["bash"]
+
+[profile.claude]
+command = ["claude"]
+cwd = "/home/dev/project"       # on the node
+env = { TERM_PROGRAM = "swarmux" }
+env_from = ["ANTHROPIC_API_KEY"] # copied from your environment at spawn; never stored

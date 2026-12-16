@@ -12,7 +12,7 @@ A distributed terminal multiplexer and control plane for orchestrating heterogen
 
 ## Status
 
-Phases 1 and 2 of 4 are done.
+Phases 1 to 3 of 4 are done.
 
 - **Secure transport**: nodes authenticate orchestrators, heartbeat and answer pings.
 - **Node daemon**: sessions run in PTYs owned by the daemon and keep running
@@ -21,10 +21,13 @@ Phases 1 and 2 of 4 are done.
   replays what was missed, or sends a screen snapshot if that has left the
   buffer. Sessions that were live when the daemon last stopped are reported
   as `TerminatedHostReboot`.
+- **Orchestrator TUI**: one interface over any number of nodes. Sessions on an
+  unreachable node are badged `OFFLINE - RECONNECTING`, dimmed, and take no
+  input. Panes, their order and the focus are kept in SQLite, so after a
+  crash or a quit the next run reattaches to everything still running.
 
-Not implemented yet: the TUI, container drivers, and agent state detection.
-There is no command-line way to start a session yet; the protocol is
-exercised by the tests in `crates/swarmux/tests`.
+Not implemented yet: container drivers, agent state detection (`WAITING`) and
+the approval queue.
 
 ## Security model
 
@@ -58,6 +61,30 @@ target/debug/swarmuxd --node-id node-a --listen 0.0.0.0:7422 \
 target/debug/swarmux ping --node node-a=127.0.0.1:7422 \
     --cert pki/laptop.pem --key pki/laptop.key --ca pki/ca.pem
 ```
+
+### The interface
+
+Copy `swarmux.example.toml` to `swarmux.toml`, list your nodes, and run
+`swarmux`. Keys go to the focused session; `Ctrl+a` starts a command:
+
+| Key | Action |
+| --- | --- |
+| `c` | start a session (pick node, then profile) |
+| `j` / `k`, `1`-`9` | move between sessions |
+| `PgUp` / `PgDn` | scroll back and forward |
+| `x` | kill the session (asks first) |
+| `r` | respawn an ended session in place |
+| `d` | dismiss an ended session |
+| `Ctrl+a` | send a literal `Ctrl+a` |
+| `q` | quit; sessions keep running |
+
+State lives in `~/.local/state/swarmux` (or `orchestrator.state_dir`):
+
+- `swarmux.db`: the session registry and layout.
+- `audit.log`: one JSON line per spawn, respawn, kill, dismiss and line of
+  input, with time, node and session id. Input text is not recorded unless
+  `audit_input = "full"`. If the log cannot be written, the action is refused.
+- `swarmux.log`: diagnostics.
 
 `deploy/swarmuxd.service` is a systemd unit for running the daemon on a node.
 
