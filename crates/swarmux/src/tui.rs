@@ -34,7 +34,7 @@ const SIDEBAR_WIDTH: u16 = 28;
 /// Below this width the sidebar is hidden to leave room for the session.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 70;
 const PREFIX_HINT: &str =
-    "c new · j/k move · 1-9 jump · x kill · r respawn · d dismiss · PgUp/PgDn scroll · ? help · q quit";
+    "c new · n next waiting · j/k move · 1-9 jump · x kill · r respawn · d dismiss · PgUp/PgDn scroll · ? help · q quit";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -135,6 +135,9 @@ impl Ui {
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('c') => self.open_picker(swarm),
+            KeyCode::Char('n') => {
+                swarm.focus_next_waiting();
+            }
             KeyCode::Char('j') | KeyCode::Down => swarm.focus_next(),
             KeyCode::Char('k') | KeyCode::Up => swarm.focus_prev(),
             KeyCode::Char(c @ '1'..='9') => swarm.focus_index(c as usize - '1' as usize),
@@ -303,7 +306,17 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, swarm: &Swarm) {
         }
         lines.push(Line::default());
     }
-    lines.insert(0, Line::styled(" swarmux", Style::new().add_modifier(Modifier::DIM)));
+    let header = match swarm.waiting_count() {
+        0 => Line::styled(" swarmux", Style::new().add_modifier(Modifier::DIM)),
+        n => Line::styled(
+            format!(" {n} waiting · Ctrl+a n "),
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    };
+    lines.insert(0, header);
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -474,6 +487,7 @@ fn draw_help(frame: &mut Frame) {
         "Keys go to the focused session, except after Ctrl+a:",
         "",
         "  c          start a session",
+        "  n          jump to the next agent waiting for you",
         "  j / k      next / previous session",
         "  1-9        jump to a session",
         "  PgUp/PgDn  scroll back / forward",
@@ -783,5 +797,49 @@ mod tests {
             };
             terminal.draw(|f| draw(f, &swarm, &ui)).unwrap();
         }
+    }
+
+    #[test]
+    fn approval_hotkey_jumps_to_the_waiting_agent_on_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = two_nodes(dir.path(), "");
+        let mut ui = Ui::default();
+        assert!(!render(&swarm, &ui).contains("waiting"));
+
+        let waiting = swarmux_proto::NodeMsg::StateChanged {
+            session: SessionId(2),
+            state: AgentState::Waiting,
+        };
+        swarm.handle(1, NodeEvent::Message(waiting));
+        let screen = render(&swarm, &ui);
+        assert!(screen.contains("1 waiting · Ctrl+a n"), "{screen}");
+        assert!(screen.contains("2 s2 WAITING"), "{screen}");
+        assert!(screen.contains("hello from a"), "focus has not moved yet: {screen}");
+
+        ui.on_key(ctrl_a(), &mut swarm);
+        ui.on_key(key(KeyCode::Char('n')), &mut swarm);
+        assert_eq!(swarm.focus(), 1);
+        let screen = render(&swarm, &ui);
+        assert!(
+            screen.contains("s2 @ b · shell · WAITING") && screen.contains("hello from b"),
+            "{screen}"
+        );
+
+        // Answer it; the keystroke goes to that agent.
+        ui.on_key(key(KeyCode::Char('y')), &mut swarm);
+        assert!(
+            matches!(wires[1].take().as_slice(), [ClientMsg::Stdin { session: SessionId(2), data }] if data == b"y")
+        );
+
+        // Nothing else waiting: say so and stay put.
+        let running = swarmux_proto::NodeMsg::StateChanged {
+            session: SessionId(2),
+            state: AgentState::Running,
+        };
+        swarm.handle(1, NodeEvent::Message(running));
+        ui.on_key(ctrl_a(), &mut swarm);
+        ui.on_key(key(KeyCode::Char('n')), &mut swarm);
+        assert_eq!(swarm.focus(), 1);
+        assert!(render(&swarm, &ui).contains("no agent is waiting"));
     }
 }
