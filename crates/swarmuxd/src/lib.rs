@@ -3,3 +3,4 @@
 pub mod server;
 
 pub use server::{Node, NodeOptions, StatsSnapshot};
+pub mod ring;
