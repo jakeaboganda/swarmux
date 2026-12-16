@@ -6,9 +6,10 @@ use std::{num::NonZeroU16, time::Duration};
 
 use common::*;
 use swarmux_proto::{
-    pki::Ca, AgentState, ClientMsg, EnvVar, ErrorCode, NodeMsg, Secret, Seq, SessionId, SessionStatus,
+    pki::Ca, AgentState, ClientMsg, DetectionRules, DriverSpec, EnvVar, ErrorCode, NodeMsg, Secret, Seq, SessionId,
+    SessionStatus,
 };
-use swarmuxd::SessionOptions;
+use swarmuxd::{DriverOptions, SessionOptions};
 
 /// Collects one session's stream and checks that chunk numbers never skip or repeat.
 struct Stream {
@@ -477,4 +478,289 @@ async fn sessions_live_at_a_crash_are_reported_as_terminated_by_reboot() {
         Client::connect(&again, &ca).await.list().await
     };
     assert!(listed_again.is_empty());
+}
+
+fn waiting_on(patterns: &[&str]) -> DetectionRules {
+    DetectionRules {
+        waiting_patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        ..DetectionRules::default()
+    }
+}
+
+/// Agent state is worked out on the node and pushed to every connected
+/// orchestrator, attached to the session or not.
+#[tokio::test]
+async fn node_reports_waiting_then_running_then_done_without_being_attached() {
+    let ca = Ca::generate("swarm").unwrap();
+    let node = start_node(&ca, loopback()).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let mut spec =
+        sh("echo working; sleep 0.4; printf 'Proceed? (y/n) '; read a; echo \"ok:$a\"; sleep 0.7; echo finished");
+    spec.rules = waiting_on(&[r"\(y/n\)\s*$"]);
+    let info = client.spawn(spec).await;
+    assert_eq!(info.agent_state, AgentState::Running);
+
+    let next_state = |m| {
+        if let NodeMsg::StateChanged { session, state } = m {
+            (session == info.id).then_some(state)
+        } else {
+            None
+        }
+    };
+    assert_eq!(client.until(next_state).await, AgentState::Waiting);
+    assert_eq!(
+        client.list().await[0].agent_state,
+        AgentState::Waiting,
+        "also visible to an orchestrator that connects later"
+    );
+
+    client.stdin(info.id, "y\n").await;
+    assert_eq!(
+        client.until(next_state).await,
+        AgentState::Running,
+        "answering the prompt ends the wait"
+    );
+    assert_eq!(client.until(next_state).await, AgentState::Done);
+}
+
+#[tokio::test]
+async fn silence_past_the_idle_limit_is_reported_as_waiting() {
+    let ca = Ca::generate("swarm").unwrap();
+    let node = start_node(&ca, loopback()).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let mut spec = sh("echo started; read line; echo resumed; sleep 600");
+    spec.rules = DetectionRules {
+        idle_waiting_ms: Some(300),
+        ..DetectionRules::default()
+    };
+    let info = client.spawn(spec).await;
+    let next_state = |m| {
+        if let NodeMsg::StateChanged { state, .. } = m {
+            Some(state)
+        } else {
+            None
+        }
+    };
+    assert_eq!(client.until(next_state).await, AgentState::Waiting);
+    client.stdin(info.id, "go\n").await;
+    assert_eq!(
+        client.until(next_state).await,
+        AgentState::Running,
+        "new output ends the idle wait"
+    );
+}
+
+#[tokio::test]
+async fn a_profile_with_a_broken_rule_does_not_start() {
+    let ca = Ca::generate("swarm").unwrap();
+    let node = start_node(&ca, loopback()).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let mut spec = sh("sleep 600");
+    spec.rules = waiting_on(&["(unclosed"]);
+    let req = client.req();
+    client
+        .send(ClientMsg::Spawn {
+            req,
+            spec: Box::new(spec),
+        })
+        .await;
+    let (code, message) = client
+        .until(|m| {
+            if let NodeMsg::Error { code, message, .. } = m {
+                Some((code, message))
+            } else {
+                None
+            }
+        })
+        .await;
+    assert_eq!(code, ErrorCode::SpawnFailed);
+    assert!(message.contains("invalid waiting pattern"), "{message}");
+    assert!(client.list().await.is_empty());
+}
+
+/// Write an executable script standing in for a container CLI.
+fn fake_cli(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// The container drivers through a real PTY, with a stand-in for the docker
+/// client that records how it was called and then runs the command locally.
+#[tokio::test]
+async fn docker_driver_streams_output_and_exit_code_and_keeps_secrets_off_the_command_line() {
+    const SECRET: &str = "sk-s3cr3t-docker";
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("docker-args");
+    let docker = fake_cli(
+        tools.path(),
+        "docker",
+        &format!(
+            "echo \"$@\" > {}\n\
+             shift 2\n\
+             while :; do case \"$1\" in -u|-w|-e) shift 2;; *) break;; esac; done\n\
+             shift\n\
+             exec \"$@\"",
+            log.display()
+        ),
+    );
+    let ca = Ca::generate("swarm").unwrap();
+    let opts = SessionOptions {
+        drivers: DriverOptions {
+            docker_bin: docker,
+            ..DriverOptions::default()
+        },
+        ..SessionOptions::default()
+    };
+    let node = start_node_with(&ca, loopback(), tempfile::tempdir().unwrap(), opts).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let mut spec = sh("echo \"in-container tty=$(tty >/dev/null && echo yes) token=${#TOKEN}\"; exit 7");
+    spec.driver = DriverSpec::Docker {
+        container: "devbox".into(),
+        user: Some("vscode".into()),
+    };
+    spec.cwd = Some("/workspace".into());
+    spec.env = vec![EnvVar {
+        name: "TOKEN".into(),
+        value: Secret::new(SECRET),
+    }];
+    let info = client.spawn(spec).await;
+    assert!(matches!(info.driver, DriverSpec::Docker { .. }));
+    client.attach(info.id, None).await;
+
+    let mut stream = Stream::new(info.id, Some(Seq::ZERO));
+    stream
+        .read_until(&mut client, &format!("in-container tty=yes token={}", SECRET.len()))
+        .await;
+    let status = client
+        .until(|m| {
+            if let NodeMsg::Exited { status, .. } = m {
+                Some(status)
+            } else {
+                None
+            }
+        })
+        .await;
+    assert_eq!(
+        status,
+        SessionStatus::Exited { code: Some(7) },
+        "the container command's exit code comes through"
+    );
+
+    let called = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        called.starts_with("exec -it -u vscode -w /workspace -e TERM -e TOKEN devbox sh -c "),
+        "{called}"
+    );
+    assert!(
+        !called.contains(SECRET),
+        "the secret must not be on the docker command line: {called}"
+    );
+}
+
+#[tokio::test]
+async fn devcontainer_driver_runs_in_the_workspace_with_env_and_working_directory() {
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("devcontainer-args");
+    let devcontainer = fake_cli(
+        tools.path(),
+        "devcontainer",
+        &format!(
+            "echo \"$1 $2 $3\" > {}\n\
+             shift 3\n\
+             while [ \"$1\" = --remote-env ]; do export \"$2\"; shift 2; done\n\
+             exec \"$@\"",
+            log.display()
+        ),
+    );
+    let ca = Ca::generate("swarm").unwrap();
+    let opts = SessionOptions {
+        drivers: DriverOptions {
+            devcontainer_bin: devcontainer,
+            ..DriverOptions::default()
+        },
+        ..SessionOptions::default()
+    };
+    let node = start_node_with(&ca, loopback(), tempfile::tempdir().unwrap(), opts).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let inside = tools.path().join("sub");
+    std::fs::create_dir(&inside).unwrap();
+    let mut spec = sh("echo \"cwd=$(pwd) token=$TOKEN term=$TERM\"");
+    spec.driver = DriverSpec::Devcontainer {
+        workspace_folder: "/home/dev/project".into(),
+    };
+    spec.cwd = Some(inside.to_string_lossy().into_owned());
+    spec.env = vec![EnvVar {
+        name: "TOKEN".into(),
+        value: Secret::new("abc"),
+    }];
+    let info = client.spawn(spec).await;
+    client.attach(info.id, None).await;
+
+    let mut stream = Stream::new(info.id, Some(Seq::ZERO));
+    stream
+        .read_until(
+            &mut client,
+            &format!("cwd={} token=abc term=xterm-256color", inside.display()),
+        )
+        .await;
+    let status = client
+        .until(|m| {
+            if let NodeMsg::Exited { status, .. } = m {
+                Some(status)
+            } else {
+                None
+            }
+        })
+        .await;
+    assert_eq!(status, SessionStatus::Exited { code: Some(0) });
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "exec --workspace-folder /home/dev/project"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_container_cli_is_a_spawn_failure() {
+    let ca = Ca::generate("swarm").unwrap();
+    let missing = DriverOptions {
+        docker_bin: "/nonexistent/docker".into(),
+        ..DriverOptions::default()
+    };
+    let opts = SessionOptions {
+        drivers: missing,
+        ..SessionOptions::default()
+    };
+    let node = start_node_with(&ca, loopback(), tempfile::tempdir().unwrap(), opts).await;
+    let mut client = Client::connect(&node, &ca).await;
+
+    let mut spec = sh("true");
+    spec.driver = DriverSpec::Docker {
+        container: "devbox".into(),
+        user: None,
+    };
+    let req = client.req();
+    client
+        .send(ClientMsg::Spawn {
+            req,
+            spec: Box::new(spec),
+        })
+        .await;
+    let code = client
+        .until(|m| {
+            if let NodeMsg::Error { code, .. } = m {
+                Some(code)
+            } else {
+                None
+            }
+        })
+        .await;
+    assert_eq!(code, ErrorCode::SpawnFailed);
 }

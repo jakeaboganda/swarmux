@@ -31,6 +31,11 @@ fn config(nodes: &[(&str, String)], extra: &str) -> Config {
     text.push_str("[profile.agent]\ncommand=['sh','-c','''");
     text.push_str(AGENT);
     text.push_str("''']\n");
+    // Asks one question, then reports the answer.
+    text.push_str(
+        "[profile.asker]\ncommand=['sh','-c','sleep 0.3; printf \"Deploy? (y/n) \"; read a; echo \"answer:$a\"; sleep 600']\n\
+         [profile.asker.detect]\nwaiting=['\\(y/n\\)\\s*$']\n",
+    );
     Config::parse(&text).unwrap()
 }
 
@@ -357,4 +362,79 @@ async fn node_reboot_marks_the_pane_terminated_and_respawn_replaces_it() {
         "the dead session was cleared from the node: {listed:?}"
     );
     assert_eq!(listed[0].id, swarm.panes()[0].session);
+}
+
+/// The approval queue end to end: a rule in the profile, detection on the
+/// node, the jump on the orchestrator, and the answer in the audit log.
+#[tokio::test]
+async fn approval_queue_finds_a_waiting_agent_on_another_node() {
+    let ca = Ca::generate("swarm").unwrap();
+    let a = start_named(
+        &ca,
+        "node-a",
+        loopback(),
+        tempfile::tempdir().unwrap(),
+        SessionOptions::default(),
+    )
+    .await;
+    let b = start_named(
+        &ca,
+        "node-b",
+        loopback(),
+        tempfile::tempdir().unwrap(),
+        SessionOptions::default(),
+    )
+    .await;
+    let cfg = config(
+        &[
+            ("node-a", a.local_addr().to_string()),
+            ("node-b", b.local_addr().to_string()),
+        ],
+        "",
+    );
+    let state = tempfile::tempdir().unwrap();
+    let (mut swarm, mut events) = orchestrator(&cfg, &ca, state.path());
+
+    settle(&mut swarm, &mut events, "both nodes online", |s| {
+        s.nodes().iter().all(|n| n.online)
+    })
+    .await;
+    swarm.spawn(1, "asker");
+    settle(&mut swarm, &mut events, "the asker pane", |s| s.panes().len() == 1).await;
+    swarm.spawn(0, "agent");
+    settle(&mut swarm, &mut events, "the agent pane", |s| s.panes().len() == 2).await;
+    assert_eq!(
+        swarm.focused().unwrap().node,
+        0,
+        "we are looking at the busy agent on node-a"
+    );
+
+    settle(&mut swarm, &mut events, "node-b's agent to be reported waiting", |s| {
+        s.waiting_count() == 1
+    })
+    .await;
+    assert!(swarm.focus_next_waiting());
+    let focused = swarm.focused().unwrap();
+    assert_eq!((focused.node, focused.profile.as_str()), (1, "asker"));
+    assert!(focused.text().contains("Deploy? (y/n)"), "{}", focused.text());
+    let asker = focused.session;
+
+    assert_eq!(swarm.input(b"y\r"), InputOutcome::Sent);
+    settle(&mut swarm, &mut events, "the answer to take effect", |s| {
+        s.focused().unwrap().text().contains("answer:y") && s.waiting_count() == 0
+    })
+    .await;
+    assert!(!swarm.focus_next_waiting(), "the queue is empty again");
+
+    swarm.shutdown();
+    let audit = std::fs::read_to_string(state.path().join("audit.log")).unwrap();
+    let approvals: Vec<serde_json::Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &serde_json::Value| e["action"] == "approval")
+        .collect();
+    assert_eq!(approvals.len(), 1, "{audit}");
+    assert_eq!(approvals[0]["node"], "node-b");
+    assert_eq!(approvals[0]["session"], asker.to_string());
+    assert!(approvals[0]["ts"].is_string());
 }
