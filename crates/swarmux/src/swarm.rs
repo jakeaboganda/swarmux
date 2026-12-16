@@ -74,6 +74,8 @@ pub struct Pane {
     streaming: bool,
     queued: Vec<u8>,
     audit_buf: Vec<u8>,
+    /// Some of `audit_buf` was typed while the agent was waiting for a human.
+    audit_approval: bool,
 }
 
 impl Pane {
@@ -189,6 +191,7 @@ impl Swarm {
                 streaming: false,
                 queued: Vec::new(),
                 audit_buf: Vec::new(),
+                audit_approval: false,
             });
         }
         swarm
@@ -255,6 +258,17 @@ impl Swarm {
         self.panes
             .get(index)
             .is_some_and(|p| self.nodes[p.node].online && p.streaming)
+    }
+
+    fn is_waiting(&self, index: usize) -> bool {
+        let pane = &self.panes[index];
+        // A state last heard before an outage may no longer be true.
+        pane.is_live() && pane.agent_state == AgentState::Waiting && self.pane_online(index)
+    }
+
+    /// How many agents are waiting for a human right now.
+    pub fn waiting_count(&self) -> usize {
+        (0..self.panes.len()).filter(|&i| self.is_waiting(i)).count()
     }
 
     /// The latest message for the status line.
@@ -333,6 +347,7 @@ impl Swarm {
             streaming: false,
             queued: Vec::new(),
             audit_buf: Vec::new(),
+            audit_approval: false,
         }
     }
 
@@ -626,7 +641,10 @@ impl Swarm {
 
     /// Accumulate delivered input and write an audit entry per line.
     fn note_input(&mut self, index: usize, bytes: &[u8]) {
-        let buf = &mut self.panes[index].audit_buf;
+        let pane = &mut self.panes[index];
+        // Input given to an agent that asked for a human is an approval.
+        pane.audit_approval |= pane.agent_state == AgentState::Waiting;
+        let buf = &mut pane.audit_buf;
         buf.extend_from_slice(bytes);
         if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) || buf.len() >= AUDIT_INPUT_CHUNK {
             self.flush_input_audit(index);
@@ -639,12 +657,17 @@ impl Swarm {
             return;
         }
         let bytes = std::mem::take(&mut pane.audit_buf);
+        let action = if std::mem::take(&mut pane.audit_approval) {
+            "approval"
+        } else {
+            "input"
+        };
         let (node, session) = (pane.node, pane.session);
         let detail = match self.audit_input {
             AuditInput::Metadata => json!({"bytes": bytes.len()}),
             AuditInput::Full => json!({"bytes": bytes.len(), "text": String::from_utf8_lossy(&bytes)}),
         };
-        self.audit("input", node, Some(session), detail);
+        self.audit(action, node, Some(session), detail);
     }
 
     pub fn kill_focused(&mut self) {
@@ -711,6 +734,25 @@ impl Swarm {
             self.flush_input_audit(self.focus);
             self.focus = index;
             self.persist_focus();
+        }
+    }
+
+    /// The approval queue: focus the next agent, on any node, that is waiting
+    /// for a human. Returns false if none is.
+    pub fn focus_next_waiting(&mut self) -> bool {
+        let count = self.panes.len();
+        let next = (1..=count)
+            .map(|step| (self.focus + step) % count)
+            .find(|&i| self.is_waiting(i));
+        match next {
+            Some(index) => {
+                self.focus_index(index);
+                true
+            }
+            None => {
+                self.notice = Some("no agent is waiting".into());
+                false
+            }
         }
     }
 
@@ -1180,5 +1222,95 @@ mod tests {
             "an action that cannot be audited must not be performed"
         );
         assert!(swarm.notice().unwrap().contains("audit"));
+    }
+
+    fn set_state(swarm: &mut Swarm, node: usize, id: u128, state: AgentState) {
+        swarm.handle(
+            node,
+            NodeEvent::Message(NodeMsg::StateChanged {
+                session: SessionId(id),
+                state,
+            }),
+        );
+    }
+
+    #[test]
+    fn approval_queue_cycles_through_waiting_agents_on_every_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = swarm_at(dir.path(), &config(""));
+        let live = |id| info(id, SessionStatus::Live);
+        connect(&mut swarm, &wires[0], 0, vec![live(1), live(2)]);
+        connect(&mut swarm, &wires[1], 1, vec![live(3), live(4)]);
+
+        assert!(!swarm.focus_next_waiting());
+        assert_eq!(swarm.focus(), 0);
+        assert!(swarm.notice().unwrap().contains("no agent is waiting"));
+
+        set_state(&mut swarm, 0, 2, AgentState::Waiting);
+        set_state(&mut swarm, 1, 4, AgentState::Waiting);
+        assert_eq!(swarm.waiting_count(), 2);
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            assert!(swarm.focus_next_waiting());
+            visited.push(swarm.focused().unwrap().session.0);
+        }
+        assert_eq!(
+            visited,
+            [2, 4, 2, 4],
+            "wraps around, skipping agents that are not waiting"
+        );
+
+        // Answered: it leaves the queue.
+        set_state(&mut swarm, 1, 4, AgentState::Running);
+        assert_eq!(swarm.waiting_count(), 1);
+        swarm.focus_index(0);
+        assert!(swarm.focus_next_waiting());
+        assert_eq!(swarm.focused().unwrap().session.0, 2);
+        assert!(
+            swarm.focus_next_waiting(),
+            "the only waiting agent is still offered when already focused"
+        );
+        assert_eq!(swarm.focused().unwrap().session.0, 2);
+    }
+
+    #[test]
+    fn agents_on_an_unreachable_node_are_not_in_the_approval_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = swarm_at(dir.path(), &config(""));
+        connect(&mut swarm, &wires[0], 0, vec![info(1, SessionStatus::Live)]);
+        connect(&mut swarm, &wires[1], 1, vec![info(2, SessionStatus::Live)]);
+        set_state(&mut swarm, 1, 2, AgentState::Waiting);
+        assert_eq!(swarm.waiting_count(), 1);
+
+        disconnect(&mut swarm, 1);
+        assert_eq!(swarm.waiting_count(), 0, "it cannot be answered, and may have moved on");
+        assert!(!swarm.focus_next_waiting());
+
+        // The session list on reconnect carries the current state.
+        let mut waiting = info(2, SessionStatus::Live);
+        waiting.agent_state = AgentState::Waiting;
+        connect(&mut swarm, &wires[1], 1, vec![waiting]);
+        assert!(swarm.focus_next_waiting());
+        assert_eq!(swarm.focused().unwrap().session.0, 2);
+    }
+
+    #[test]
+    fn input_to_a_waiting_agent_is_audited_as_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = swarm_at(dir.path(), &config(""));
+        connect(&mut swarm, &wires[0], 0, vec![info(1, SessionStatus::Live)]);
+        swarm.input(b"ls\r");
+        set_state(&mut swarm, 0, 1, AgentState::Waiting);
+        swarm.input(b"y");
+        set_state(&mut swarm, 0, 1, AgentState::Running);
+        swarm.input(b"\r");
+        swarm.input(b"pwd\r");
+
+        let lines = audit_lines(dir.path());
+        let actions: Vec<&str> = lines.iter().map(|l| l["action"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["input", "approval", "input"]);
+        assert_eq!(lines[1]["node"], "a");
+        assert_eq!(lines[1]["session"], SessionId(1).to_string());
+        assert_eq!(lines[1]["bytes"], 2);
     }
 }
