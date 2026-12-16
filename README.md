@@ -12,7 +12,7 @@ A distributed terminal multiplexer and control plane for orchestrating heterogen
 
 ## Status
 
-Phases 1 to 3 of 4 are done.
+All four planned phases are done.
 
 - **Secure transport**: nodes authenticate orchestrators, heartbeat and answer pings.
 - **Node daemon**: sessions run in PTYs owned by the daemon and keep running
@@ -25,9 +25,17 @@ Phases 1 to 3 of 4 are done.
   unreachable node are badged `OFFLINE - RECONNECTING`, dimmed, and take no
   input. Panes, their order and the focus are kept in SQLite, so after a
   crash or a quit the next run reattaches to everything still running.
+- **Containers**: a profile can run its agent inside a running Docker
+  container (`docker exec -it`) or a devcontainer (`devcontainer exec`) on
+  the node, with the same capture, replay and exit codes as a local command.
+- **Agent state and approvals**: each node classifies its agents as
+  `RUNNING`, `WAITING`, `DONE` or `ERROR` from per-profile rules and pushes
+  changes to the orchestrator. `Ctrl+a n` jumps to the next agent, on any
+  node, that is waiting for you.
 
-Not implemented yet: container drivers, agent state detection (`WAITING`) and
-the approval queue.
+Not implemented: the optional SSH-bootstrap mode (launching `swarmuxd` over
+`ssh` with ephemeral pinned certificates), split-pane layouts, and
+broadcasting input to several sessions.
 
 ## Security model
 
@@ -70,6 +78,7 @@ Copy `swarmux.example.toml` to `swarmux.toml`, list your nodes, and run
 | Key | Action |
 | --- | --- |
 | `c` | start a session (pick node, then profile) |
+| `n` | jump to the next agent waiting for you |
 | `j` / `k`, `1`-`9` | move between sessions |
 | `PgUp` / `PgDn` | scroll back and forward |
 | `x` | kill the session (asks first) |
@@ -82,9 +91,37 @@ State lives in `~/.local/state/swarmux` (or `orchestrator.state_dir`):
 
 - `swarmux.db`: the session registry and layout.
 - `audit.log`: one JSON line per spawn, respawn, kill, dismiss and line of
-  input, with time, node and session id. Input text is not recorded unless
+  input, with time, node and session id. Input given to an agent that was
+  waiting is recorded as an `approval`. Input text is not recorded unless
   `audit_input = "full"`. If the log cannot be written, the action is refused.
 - `swarmux.log`: diagnostics.
+
+### Agent state detection
+
+Rules live in the profile and run on the node against the agent's visible
+screen, a few times a second:
+
+1. a `running` pattern anywhere on screen means the agent is working;
+2. otherwise a `waiting` pattern near the bottom means it needs you;
+3. otherwise an `error` pattern near the bottom means it failed;
+4. otherwise `idle_ms` without output means it is waiting.
+
+Profiles named `claude`, `pi`, `aider`, `codex` or `gemini` get a built-in
+rule set. Those presets are written from each tool's usual prompts and have
+not been verified against the real agents; treat them as a starting point and
+override them in `[profile.<name>.detect]`. See `swarmux.example.toml`.
+
+### Containers
+
+With `container = "<name>"` a profile runs through `docker exec -it` in a
+container that is already running on the node; with `devcontainer = "<folder>"`
+through `devcontainer exec --workspace-folder`. Pass `--docker-bin podman` to
+`swarmuxd` to use another client.
+
+Environment variables reach a Docker session by name (`-e NAME`), so their
+values do not appear in the node's process list. The devcontainer CLI only
+accepts `NAME=VALUE` arguments, so there they are visible to other users on
+the node while the session runs.
 
 `deploy/swarmuxd.service` is a systemd unit for running the daemon on a node.
 
