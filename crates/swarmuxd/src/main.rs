@@ -30,6 +30,12 @@ struct Args {
     /// Recent output kept in memory per session for replay, in bytes.
     #[arg(long, default_value_t = 10 * 1024 * 1024)]
     ring_bytes: usize,
+    /// Program used for sessions in Docker containers (e.g. `podman`).
+    #[arg(long, default_value = "docker")]
+    docker_bin: String,
+    /// Program used for sessions in devcontainers.
+    #[arg(long, default_value = "devcontainer")]
+    devcontainer_bin: String,
 }
 
 #[tokio::main]
@@ -41,6 +47,8 @@ async fn main() -> anyhow::Result<()> {
     let roots = TrustAnchors::from_file(&args.ca).context("loading CA")?;
     let mut opts = NodeOptions::new(args.node_id, &args.data_dir);
     opts.sessions.ring_capacity = args.ring_bytes;
+    opts.sessions.drivers.docker_bin = args.docker_bin;
+    opts.sessions.drivers.devcontainer_bin = args.devcontainer_bin;
     let node = Node::bind(args.listen, &identity, &roots, opts)
         .with_context(|| format!("starting on {} with data in {}", args.listen, args.data_dir.display()))?;
 

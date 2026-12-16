@@ -22,7 +22,11 @@ use swarmux_proto::{AgentState, NodeMsg, Secret, Seq, SessionId, SessionInfo, Se
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-use crate::{driver, ring::Ring, wal::Wal};
+use crate::{
+    driver::{self, DriverOptions},
+    ring::Ring,
+    wal::Wal,
+};
 
 const META: &str = "meta.bin";
 const READ_CHUNK: usize = 8 * 1024;
@@ -38,6 +42,7 @@ pub struct SessionOptions {
     pub ring_capacity: usize,
     /// Size of one on-disk log segment; two are kept per session.
     pub wal_segment_bytes: u64,
+    pub drivers: DriverOptions,
 }
 
 impl Default for SessionOptions {
@@ -45,6 +50,7 @@ impl Default for SessionOptions {
         SessionOptions {
             ring_capacity: 10 * 1024 * 1024,
             wal_segment_bytes: 16 * 1024 * 1024,
+            drivers: DriverOptions::default(),
         }
     }
 }
@@ -123,7 +129,7 @@ impl Session {
         events: broadcast::Sender<NodeMsg>,
     ) -> Result<Arc<Session>, String> {
         let (rows, cols) = size(spec.rows, spec.cols)?;
-        let cmd = driver::for_spec(&spec.driver)?.command(&spec)?;
+        let cmd = driver::for_spec(&spec.driver, &opts.drivers).command(&spec)?;
 
         let pair = native_pty_system()
             .openpty(PtySize {

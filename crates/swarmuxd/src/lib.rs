@@ -8,5 +8,6 @@ pub mod session;
 pub mod sessions;
 pub mod wal;
 
+pub use driver::DriverOptions;
 pub use server::{Node, NodeOptions, StatsSnapshot};
 pub use session::SessionOptions;
