@@ -3,9 +3,14 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     ops::Deref,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -19,7 +24,7 @@ use swarmux_proto::{
 };
 use swarmuxd::{Node, NodeOptions, SessionOptions};
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::{net::UdpSocket, time::timeout};
 
 pub const NODE: &str = "node-a";
 pub const WAIT: Duration = Duration::from_secs(10);
@@ -70,11 +75,15 @@ pub async fn start_node(ca: &Ca, addr: SocketAddr) -> TestNode {
 }
 
 pub async fn start_node_with(ca: &Ca, addr: SocketAddr, data: TempDir, sessions: SessionOptions) -> TestNode {
-    let mut opts = NodeOptions::new(NODE, data.path());
+    start_named(ca, NODE, addr, data, sessions).await
+}
+
+pub async fn start_named(ca: &Ca, name: &str, addr: SocketAddr, data: TempDir, sessions: SessionOptions) -> TestNode {
+    let mut opts = NodeOptions::new(name, data.path());
     opts.heartbeat_interval = Duration::from_millis(100);
     opts.tuning = fast_tuning();
     opts.sessions = sessions;
-    let id = identity(&ca.issue_node(NODE, 1).unwrap());
+    let id = identity(&ca.issue_node(name, 1).unwrap());
     // A just-released port can take a moment to become bindable again.
     let deadline = tokio::time::Instant::now() + WAIT;
     let node = loop {
@@ -120,10 +129,16 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(node: &Node, ca: &Ca) -> Client {
+        Client::connect_named(node, NODE, ca).await
+    }
+
+    pub async fn connect_named(node: &Node, name: &str, ca: &Ca) -> Client {
         let id = identity(&ca.issue_client("laptop", 1).unwrap());
-        let link = connect(&target(node), Some(&id), &roots(ca), &link_options())
-            .await
-            .unwrap();
+        let target = NodeTarget {
+            name: name.into(),
+            addr: node.local_addr().to_string(),
+        };
+        let link = connect(&target, Some(&id), &roots(ca), &link_options()).await.unwrap();
         Client { link, next_req: 0 }
     }
 
@@ -225,5 +240,65 @@ pub fn copy_dir(from: &Path, to: &Path) {
         } else {
             std::fs::copy(&path, &dest).unwrap();
         }
+    }
+}
+
+/// A UDP relay in front of a node, with a switch that silently drops every
+/// packet in both directions: a network outage the node itself never sees.
+pub struct Relay {
+    pub addr: SocketAddr,
+    blackhole: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    pub async fn start(upstream: SocketAddr) -> Relay {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let dropping = blackhole.clone();
+        let task = tokio::spawn(async move {
+            // One upstream socket per client address, so the node can tell clients apart.
+            let mut clients: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, client)) = front.recv_from(&mut buf).await else {
+                    break;
+                };
+                if dropping.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let up = match clients.get(&client) {
+                    Some(up) => up.clone(),
+                    None => {
+                        let up = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        up.connect(upstream).await.unwrap();
+                        clients.insert(client, up.clone());
+                        let (back, front, dropping) = (up.clone(), front.clone(), dropping.clone());
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 65536];
+                            while let Ok(n) = back.recv(&mut buf).await {
+                                if !dropping.load(Ordering::Relaxed) {
+                                    let _ = front.send_to(&buf[..n], client).await;
+                                }
+                            }
+                        });
+                        up
+                    }
+                };
+                let _ = up.send(&buf[..n]).await;
+            }
+        });
+        Relay { addr, blackhole, task }
+    }
+
+    pub fn set_blackhole(&self, on: bool) {
+        self.blackhole.store(on, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
