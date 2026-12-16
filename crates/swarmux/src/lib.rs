@@ -3,6 +3,7 @@
 pub mod backoff;
 pub mod config;
 pub mod link;
+pub mod store;
 pub mod supervisor;
 
 pub use backoff::Backoff;
