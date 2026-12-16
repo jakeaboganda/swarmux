@@ -87,9 +87,135 @@ pub struct Profile {
     /// Variables copied from the orchestrator's own environment at spawn time.
     #[serde(default)]
     pub env_from: Vec<String>,
+    /// Run inside this already-running Docker container on the node.
+    pub container: Option<String>,
+    /// With `container`: the user to run as inside it.
+    pub user: Option<String>,
+    /// Run inside the devcontainer for this workspace folder on the node.
+    pub devcontainer: Option<String>,
+    /// How to tell what the agent is doing. Without this section, a profile
+    /// named after a built-in preset uses that preset.
+    pub detect: Option<Detect>,
+}
+
+/// Rules for classifying an agent from its screen, evaluated on the node.
+/// Patterns are regular expressions matched per line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Detect {
+    /// Start from a built-in rule set: one of [`PRESETS`], or `"none"`.
+    pub preset: Option<String>,
+    /// Near the bottom of the screen: the agent needs a human.
+    #[serde(default)]
+    pub waiting: Vec<String>,
+    /// Anywhere on screen: the agent is working, whatever else is visible.
+    #[serde(default)]
+    pub running: Vec<String>,
+    /// Near the bottom of the screen: the agent has failed.
+    #[serde(default)]
+    pub error: Vec<String>,
+    /// Treat this many milliseconds without output as waiting. 0 disables.
+    pub idle_ms: Option<u32>,
+}
+
+/// Names of the built-in rule sets.
+pub const PRESETS: &[&str] = &["claude", "pi", "aider", "codex", "gemini", "generic"];
+
+/// Confirmation prompts common to most command-line tools.
+const GENERIC_WAITING: &[&str] = &[
+    r"(?i)\(y/n\)\s*:?\s*$",
+    r"(?i)\[y/n\]\s*:?\s*$",
+    r"(?i)\(yes/no\)\s*:?\s*$",
+    r"(?i)press enter to continue",
+];
+
+/// A built-in rule set. These are starting points written from each tool's
+/// usual prompts, not guarantees: agents change their wording between
+/// releases, so check them against the version you run and override in
+/// `[profile.<name>.detect]` where they miss.
+fn preset(name: &str) -> Option<DetectionRules> {
+    let (waiting, running, idle_ms): (&[&str], &[&str], u32) = match name {
+        "claude" => (
+            &[r"Do you want to .*\?", r"Would you like to proceed", r"❯\s*1\.\s*Yes"],
+            &[r"esc to interrupt"],
+            4000,
+        ),
+        "codex" => (
+            &[r"(?i)allow .*\?\s*$", r"(?i)approve .*\?\s*$"],
+            &[r"(?i)esc to interrupt"],
+            4000,
+        ),
+        "gemini" => (
+            &[r"Allow execution", r"Apply this change\?"],
+            &[r"(?i)esc to cancel"],
+            4000,
+        ),
+        "aider" => (&[r"\(Y\)es/\(N\)o.*:\s*$", r"^>\s*$"], &[], 4000),
+        "pi" => (&[], &[], 4000),
+        "generic" => (&[], &[], 0),
+        _ => return None,
+    };
+    let own = |patterns: &[&str]| patterns.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let mut waiting_patterns = own(waiting);
+    waiting_patterns.extend(own(GENERIC_WAITING));
+    Some(DetectionRules {
+        waiting_patterns,
+        running_patterns: own(running),
+        error_patterns: Vec::new(),
+        idle_waiting_ms: (idle_ms > 0).then_some(idle_ms),
+    })
 }
 
 impl Profile {
+    /// The state rules sent to the node for a profile called `name`.
+    pub fn rules(&self, name: &str) -> Result<DetectionRules, String> {
+        let base =
+            match self.detect.as_ref().map(|d| d.preset.as_deref()) {
+                // No section at all: a well-known profile name implies its preset.
+                None => preset(name),
+                Some(None) => None,
+                Some(Some("none")) => None,
+                Some(Some(chosen)) => Some(preset(chosen).ok_or_else(|| {
+                    format!("unknown detect preset {chosen:?}; choose one of {PRESETS:?} or \"none\"")
+                })?),
+            };
+        let mut rules = base.unwrap_or_default();
+        if let Some(d) = &self.detect {
+            rules.waiting_patterns.extend(d.waiting.iter().cloned());
+            rules.running_patterns.extend(d.running.iter().cloned());
+            rules.error_patterns.extend(d.error.iter().cloned());
+            if let Some(ms) = d.idle_ms {
+                rules.idle_waiting_ms = (ms > 0).then_some(ms);
+            }
+        }
+        for (kind, patterns) in [
+            ("waiting", &rules.waiting_patterns),
+            ("running", &rules.running_patterns),
+            ("error", &rules.error_patterns),
+        ] {
+            for pattern in patterns {
+                regex::Regex::new(pattern).map_err(|e| format!("bad {kind} pattern {pattern:?}: {e}"))?;
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Where the node should run this profile.
+    pub fn driver(&self) -> Result<DriverSpec, String> {
+        match (&self.container, &self.devcontainer, &self.user) {
+            (Some(_), Some(_), _) => Err("set either container or devcontainer, not both".into()),
+            (Some(container), None, user) => Ok(DriverSpec::Docker {
+                container: container.clone(),
+                user: user.clone(),
+            }),
+            (None, _, Some(_)) => Err("user only applies together with container".into()),
+            (None, Some(folder), None) => Ok(DriverSpec::Devcontainer {
+                workspace_folder: folder.clone(),
+            }),
+            (None, None, None) => Ok(DriverSpec::Native),
+        }
+    }
+
     /// Build the spawn request for a session of this profile. `lookup`
     /// resolves `env_from` names, normally from the process environment.
     pub fn spawn_spec(
@@ -118,14 +244,14 @@ impl Profile {
         Ok(SpawnSpec {
             name: name.to_owned(),
             profile: profile.to_owned(),
-            driver: DriverSpec::Native,
+            driver: self.driver()?,
             argv: self.command.clone(),
             cwd: self.cwd.clone(),
             env,
             stdin_secret: None,
             rows,
             cols,
-            rules: DetectionRules::default(),
+            rules: self.rules(profile)?,
         })
     }
 }
@@ -162,6 +288,9 @@ impl Config {
             if profile.command.first().is_none_or(|c| c.is_empty()) {
                 return Err(format!("profile {name:?} has an empty command"));
             }
+            // Surface mistakes when the file is read, not at the first spawn.
+            profile.driver().map_err(|e| format!("profile {name:?}: {e}"))?;
+            profile.rules(name).map_err(|e| format!("profile {name:?}: {e}"))?;
         }
         if cfg.profiles.is_empty() {
             cfg.profiles.insert(
@@ -171,6 +300,10 @@ impl Config {
                     cwd: None,
                     env: BTreeMap::new(),
                     env_from: Vec::new(),
+                    container: None,
+                    user: None,
+                    devcontainer: None,
+                    detect: None,
                 },
             );
         }
@@ -265,5 +398,120 @@ mod tests {
 
         let err = profile.spawn_spec("claude", "x", (1, 1), |_| None).unwrap_err();
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+    }
+
+    fn with_profiles(profiles: &str) -> Result<Config, String> {
+        Config::parse(&format!(
+            "[orchestrator]\ncert='c'\nkey='k'\nca='a'\n[[node]]\nname='n'\naddr='h:1'\n{profiles}"
+        ))
+    }
+
+    #[test]
+    fn profiles_choose_a_driver() {
+        let cfg = with_profiles(
+            "[profile.a]\ncommand=['x']\n\
+             [profile.b]\ncommand=['x']\ncontainer='dev'\nuser='vscode'\n\
+             [profile.c]\ncommand=['x']\ndevcontainer='/home/dev/proj'\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.profiles["a"].driver().unwrap(), DriverSpec::Native);
+        assert_eq!(
+            cfg.profiles["b"].driver().unwrap(),
+            DriverSpec::Docker {
+                container: "dev".into(),
+                user: Some("vscode".into())
+            }
+        );
+        assert_eq!(
+            cfg.profiles["c"].driver().unwrap(),
+            DriverSpec::Devcontainer {
+                workspace_folder: "/home/dev/proj".into()
+            }
+        );
+        let spec = cfg.profiles["b"].spawn_spec("b", "s", (24, 80), |_| None).unwrap();
+        assert!(matches!(spec.driver, DriverSpec::Docker { .. }));
+
+        let both = with_profiles("[profile.x]\ncommand=['x']\ncontainer='a'\ndevcontainer='/b'\n").unwrap_err();
+        assert!(both.contains("not both"), "{both}");
+        let stray = with_profiles("[profile.x]\ncommand=['x']\nuser='root'\n").unwrap_err();
+        assert!(stray.contains("user only applies"), "{stray}");
+    }
+
+    #[test]
+    fn well_known_profile_names_get_their_preset_and_custom_ones_get_nothing() {
+        let cfg = with_profiles("[profile.claude]\ncommand=['claude']\n[profile.mytool]\ncommand=['x']\n").unwrap();
+        let claude = cfg.profiles["claude"].rules("claude").unwrap();
+        assert!(claude.running_patterns.iter().any(|p| p.contains("esc to interrupt")));
+        assert!(claude.waiting_patterns.len() > GENERIC_WAITING.len());
+        assert!(claude.idle_waiting_ms.is_some());
+        assert_eq!(
+            cfg.profiles["mytool"].rules("mytool").unwrap(),
+            DetectionRules::default()
+        );
+    }
+
+    #[test]
+    fn detect_section_extends_a_preset_or_stands_alone() {
+        let cfg = with_profiles(
+            "[profile.claude]\ncommand=['claude']\n[profile.claude.detect]\npreset='none'\n\
+             [profile.custom]\ncommand=['x']\n\
+             [profile.custom.detect]\npreset='generic'\nwaiting=['^Continue\\?']\nerror=['FATAL']\nidle_ms=1500\n\
+             [profile.own]\ncommand=['x']\n[profile.own.detect]\nwaiting=['^\\$ $']\n\
+             [profile.quiet]\ncommand=['pi']\n[profile.quiet.detect]\npreset='pi'\nidle_ms=0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.profiles["claude"].rules("claude").unwrap(),
+            DetectionRules::default(),
+            "preset can be switched off"
+        );
+
+        let custom = cfg.profiles["custom"].rules("custom").unwrap();
+        assert_eq!(custom.waiting_patterns.len(), GENERIC_WAITING.len() + 1);
+        assert_eq!(custom.error_patterns, ["FATAL"]);
+        assert_eq!(custom.idle_waiting_ms, Some(1500));
+
+        let own = cfg.profiles["own"].rules("own").unwrap();
+        assert_eq!(
+            own.waiting_patterns,
+            [r"^\$ $"],
+            "a section without a preset uses only what it lists"
+        );
+        assert_eq!(
+            cfg.profiles["quiet"].rules("quiet").unwrap().idle_waiting_ms,
+            None,
+            "idle_ms = 0 disables"
+        );
+    }
+
+    #[test]
+    fn every_preset_compiles_and_bad_rules_are_caught_when_loading() {
+        for name in PRESETS {
+            let profile = with_profiles(&format!(
+                "[profile.p]\ncommand=['x']\n[profile.p.detect]\npreset='{name}'\n"
+            ));
+            profile.unwrap().profiles["p"].rules("p").unwrap();
+        }
+        let bad = with_profiles("[profile.p]\ncommand=['x']\n[profile.p.detect]\nwaiting=['(unclosed']\n").unwrap_err();
+        assert!(
+            bad.contains("profile \"p\"") && bad.contains("bad waiting pattern"),
+            "{bad}"
+        );
+        let unknown = with_profiles("[profile.p]\ncommand=['x']\n[profile.p.detect]\npreset='hal9000'\n").unwrap_err();
+        assert!(unknown.contains("unknown detect preset"), "{unknown}");
+    }
+
+    #[test]
+    fn the_shipped_example_config_is_valid() {
+        let cfg = Config::parse(include_str!("../../../swarmux.example.toml")).unwrap();
+        assert!(matches!(
+            cfg.profiles["aider-in-container"].driver().unwrap(),
+            DriverSpec::Docker { .. }
+        ));
+        assert!(!cfg.profiles["deploy-bot"]
+            .rules("deploy-bot")
+            .unwrap()
+            .waiting_patterns
+            .is_empty());
     }
 }

@@ -20,8 +20,39 @@ addr = "gpu-box.internal:7422"
 [profile.shell]
 command = ["bash"]
 
+# A profile named claude, pi, aider, codex or gemini gets built-in rules for
+# telling when the agent is waiting for you. They are starting points: check
+# them against the version you run, and adjust under [profile.<name>.detect].
 [profile.claude]
 command = ["claude"]
-cwd = "/home/dev/project"       # on the node
+cwd = "/home/dev/project"        # on the node
 env = { TERM_PROGRAM = "swarmux" }
 env_from = ["ANTHROPIC_API_KEY"] # copied from your environment at spawn; never stored
+
+# Inside an already-running Docker container on the node (docker exec -it).
+[profile.aider-in-container]
+command = ["aider"]
+container = "project-dev"
+user = "vscode"
+cwd = "/workspaces/project"      # inside the container
+env_from = ["OPENAI_API_KEY"]
+
+[profile.aider-in-container.detect]
+preset = "aider"                 # the profile name is not a preset, so name one
+
+# Inside a devcontainer (devcontainer exec --workspace-folder ...).
+[profile.codex-devcontainer]
+command = ["codex"]
+devcontainer = "/home/dev/project"
+
+# Your own tool, with your own rules. Patterns are regular expressions
+# matched per line; waiting and error only look near the bottom of the screen.
+[profile.deploy-bot]
+command = ["./deploy-bot"]
+
+[profile.deploy-bot.detect]
+# preset = "generic"             # adds common (y/n)-style prompts
+waiting = ['Approve this plan\?', '^> $']
+running = ['Applying step \d+']  # anywhere on screen: busy, whatever else shows
+error = ['(?i)fatal:']
+idle_ms = 5000                   # this long without output also counts as waiting
