@@ -1,10 +1,12 @@
-//! The Swarmux node daemon: accepts mutually authenticated orchestrators over QUIC.
+//! The Swarmux node daemon: owns PTY sessions and serves them to mutually
+//! authenticated orchestrators over QUIC.
 
-pub mod server;
-
-pub use server::{Node, NodeOptions, StatsSnapshot};
-pub mod ring;
-pub mod wal;
 pub mod driver;
+pub mod ring;
+pub mod server;
 pub mod session;
 pub mod sessions;
+pub mod wal;
+
+pub use server::{Node, NodeOptions, StatsSnapshot};
+pub use session::SessionOptions;

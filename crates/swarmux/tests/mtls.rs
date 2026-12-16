@@ -1,74 +1,19 @@
 //! End-to-end checks of the secure transport against a real `swarmuxd` node on loopback.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+mod common;
 
-use swarmux::{connect, supervise, LinkOptions, LinkState, NodeEvent, NodeTarget, SendError, SupervisorOptions};
+use std::{sync::Arc, time::Duration};
+
+use common::*;
+use swarmux::{connect, supervise, LinkState, NodeEvent, NodeTarget, SendError, SupervisorOptions};
 use swarmux_proto::{
     frame::{read_frame, write_frame},
-    pki::{Ca, CertifiedKey},
-    tls::{Identity, TrustAnchors},
-    transport::Tuning,
+    pki::Ca,
+    tls::Identity,
     ClientMsg, Error, NodeMsg, ReqId, PROTOCOL_VERSION,
 };
-use swarmuxd::{Node, NodeOptions};
+use swarmuxd::Node;
 use tokio::{sync::mpsc, time::timeout};
-
-const NODE: &str = "node-a";
-const WAIT: Duration = Duration::from_secs(10);
-
-fn identity(pair: &CertifiedKey) -> Identity {
-    Identity::from_pem(&pair.cert_pem, &pair.key_pem).unwrap()
-}
-
-fn roots(ca: &Ca) -> TrustAnchors {
-    TrustAnchors::from_pem(ca.cert_pem()).unwrap()
-}
-
-fn fast_tuning() -> Tuning {
-    Tuning {
-        keep_alive: Duration::from_millis(200),
-        idle_timeout: Duration::from_secs(2),
-    }
-}
-
-fn link_options() -> LinkOptions {
-    LinkOptions {
-        connect_timeout: Duration::from_secs(3),
-        tuning: fast_tuning(),
-        ..LinkOptions::default()
-    }
-}
-
-/// Start a node for `NODE` trusting `ca`, on `addr` (port 0 picks a free one).
-async fn start_node(ca: &Ca, addr: SocketAddr) -> Node {
-    let mut opts = NodeOptions::new(NODE);
-    opts.heartbeat_interval = Duration::from_millis(100);
-    opts.tuning = fast_tuning();
-    let id = identity(&ca.issue_node(NODE, 1).unwrap());
-    // A just-released port can take a moment to become bindable again.
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let node = loop {
-        match Node::bind(addr, &id, &roots(ca), opts.clone()) {
-            Ok(node) => break node,
-            Err(e) if tokio::time::Instant::now() > deadline => panic!("bind {addr}: {e}"),
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    };
-    let serving = node.clone();
-    tokio::spawn(async move { serving.serve().await });
-    node
-}
-
-fn target(node: &Node) -> NodeTarget {
-    NodeTarget {
-        name: NODE.into(),
-        addr: node.local_addr().to_string(),
-    }
-}
-
-fn loopback() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
 
 /// Poll until the node has counted a rejected handshake.
 async fn wait_for_rejection(node: &Node) {
