@@ -7,6 +7,7 @@ pub mod keys;
 pub mod link;
 pub mod store;
 pub mod supervisor;
+pub mod swarm;
 
 pub use backoff::Backoff;
 pub use link::{connect, Link, LinkOptions, NodeTarget};
