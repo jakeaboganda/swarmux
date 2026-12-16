@@ -13,7 +13,7 @@ use std::{
         mpsc::{sync_channel, SyncSender, TrySendError},
         Arc, Mutex, MutexGuard,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use portable_pty::{native_pty_system, ChildKiller, MasterPty, PtySize};
@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 use crate::{
+    detect::Detector,
     driver::{self, DriverOptions},
     ring::Ring,
     wal::Wal,
@@ -35,6 +36,8 @@ const STDIN_QUEUE: usize = 1024;
 /// How long echo stays off after a spawn-time secret is written, so the
 /// terminal has consumed it before echo returns.
 const SECRET_ECHO_GUARD: Duration = Duration::from_millis(150);
+/// How often a live session's agent state is re-evaluated.
+const CLASSIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
@@ -60,6 +63,8 @@ struct Core {
     ring: Ring,
     parser: vt100::Parser,
     wal: Option<Wal>,
+    /// When the process last wrote to its terminal.
+    last_output: Instant,
 }
 
 /// Handles to a live process. Absent for sessions recovered from disk.
@@ -76,6 +81,8 @@ pub struct Session {
     /// Bumped on every new chunk and every status change.
     progress: watch::Sender<u64>,
     io: Option<Io>,
+    /// The profile's state rules. Absent for sessions recovered from disk.
+    detector: Option<Detector>,
 }
 
 /// What an attached client should be sent next.
@@ -130,6 +137,9 @@ impl Session {
     ) -> Result<Arc<Session>, String> {
         let (rows, cols) = size(spec.rows, spec.cols)?;
         let cmd = driver::for_spec(&spec.driver, &opts.drivers).command(&spec)?;
+        // Checked before anything is started: a profile with a broken rule
+        // would otherwise run with no state detection at all.
+        let detector = Detector::new(&spec.rules)?;
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -196,6 +206,7 @@ impl Session {
                 ring: Ring::new(opts.ring_capacity),
                 parser: vt100::Parser::new(rows, cols, 0),
                 wal: Some(wal),
+                last_output: Instant::now(),
             }),
             progress: watch::channel(0).0,
             io: Some(Io {
@@ -203,6 +214,7 @@ impl Session {
                 stdin: stdin_tx,
                 killer: Mutex::new(child.clone_killer()),
             }),
+            detector: Some(detector),
         });
 
         // Blocking PTY writes get their own thread so a child that stops
@@ -223,6 +235,18 @@ impl Session {
                 if writer.write_all(&data).and_then(|()| writer.flush()).is_err() {
                     break;
                 }
+            }
+        });
+
+        // Re-evaluate the agent's state on a timer rather than per chunk:
+        // "idle" is a property of time passing, and a burst of output needs
+        // no more than one look.
+        let watching = session.clone();
+        let state_events = events.clone();
+        std::thread::spawn(move || {
+            while watching.is_live() {
+                std::thread::sleep(CLASSIFY_INTERVAL);
+                watching.classify(&state_events);
             }
         });
 
@@ -279,9 +303,11 @@ impl Session {
                 ring,
                 parser,
                 wal: None,
+                last_output: Instant::now(),
             }),
             progress: watch::channel(0).0,
             io: None,
+            detector: None,
         }))
     }
 
@@ -295,6 +321,7 @@ impl Session {
             let mut core = self.core();
             let seq = core.ring.push(data.into());
             core.parser.process(data);
+            core.last_output = Instant::now();
             if let Some(wal) = &mut core.wal {
                 if let Err(e) = wal.append(seq, data) {
                     warn!(session = %self.id, error = %e, "output log write failed; logging stopped for this session");
@@ -303,6 +330,28 @@ impl Session {
             }
         }
         self.progress.send_modify(|n| *n += 1);
+    }
+
+    /// Apply the profile's rules to the current screen and announce a change.
+    fn classify(&self, events: &broadcast::Sender<NodeMsg>) {
+        let Some(detector) = &self.detector else { return };
+        let state = {
+            let mut core = self.core();
+            // The exit path owns the state once the process is gone.
+            if core.info.status != SessionStatus::Live {
+                return;
+            }
+            let state = detector.classify(&core.parser.screen().contents(), core.last_output.elapsed());
+            if state == core.info.agent_state {
+                return;
+            }
+            core.info.agent_state = state;
+            state
+        };
+        let _ = events.send(NodeMsg::StateChanged {
+            session: self.id,
+            state,
+        });
     }
 
     fn on_exit(&self, code: Option<i32>, events: &broadcast::Sender<NodeMsg>) {

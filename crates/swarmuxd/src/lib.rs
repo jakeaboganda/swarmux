@@ -1,6 +1,7 @@
 //! The Swarmux node daemon: owns PTY sessions and serves them to mutually
 //! authenticated orchestrators over QUIC.
 
+pub mod detect;
 pub mod driver;
 pub mod ring;
 pub mod server;
