@@ -1,0 +1,24 @@
+[Unit]
+Description=Swarmux node daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Run as the account whose agents this node hosts; sessions inherit it.
+User=swarmux
+ExecStart=/usr/local/bin/swarmuxd \
+    --node-id %H \
+    --listen 0.0.0.0:7422 \
+    --cert /etc/swarmuxd/node.pem \
+    --key /etc/swarmuxd/node.key \
+    --ca /etc/swarmuxd/ca.pem \
+    --data-dir /var/lib/swarmuxd
+StateDirectory=swarmuxd
+StateDirectoryMode=0700
+Restart=always
+RestartSec=1
+# Agents run in the daemon's PTYs and cannot outlive it, so stop them with it.
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
