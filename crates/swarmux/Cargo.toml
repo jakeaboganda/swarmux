@@ -16,6 +16,8 @@ tracing-subscriber = "0.3.23"
 
 [dev-dependencies]
 swarmuxd = { path = "../swarmuxd" }
+tempfile = "3.27.0"
+vt100 = "0.18.1"
 
 [[bin]]
 name = "swarmux"
