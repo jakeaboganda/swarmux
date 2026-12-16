@@ -1,5 +1,6 @@
 //! The Swarmux orchestrator: connects to node daemons and keeps the links alive.
 
+pub mod audit;
 pub mod backoff;
 pub mod config;
 pub mod link;
