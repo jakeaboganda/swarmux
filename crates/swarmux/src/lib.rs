@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod backoff;
 pub mod config;
+pub mod keys;
 pub mod link;
 pub mod store;
 pub mod supervisor;
