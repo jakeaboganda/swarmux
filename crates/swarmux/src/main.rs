@@ -1,26 +1,31 @@
 use std::{
     fs::OpenOptions,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use swarmux::{supervise, NodeEvent, NodeTarget, SupervisorOptions};
+use swarmux::{
+    audit::Audit, config::Config, store::Store, supervise, swarm::Swarm, tui, NodeEvent, NodeTarget, SupervisorOptions,
+};
 use swarmux_proto::{
     pki::{Ca, CertifiedKey, DEFAULT_LEAF_VALIDITY_DAYS},
     tls::{Identity, TrustAnchors},
     NodeMsg,
 };
 
-/// Swarmux orchestrator.
+/// Swarmux orchestrator. With no subcommand, opens the terminal interface.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Configuration file.
+    #[arg(long, default_value = "swarmux.toml")]
+    config: PathBuf,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -157,10 +162,48 @@ async fn ping(nodes: Vec<NodeTarget>, cert: &Path, key: &Path, ca: &Path) -> any
     Ok(())
 }
 
+/// Open the interface described by `config_path` and run it until the user quits.
+async fn interface(config_path: &Path) -> anyhow::Result<()> {
+    let cfg = Config::load(config_path).map_err(anyhow::Error::msg)?;
+    let o = &cfg.orchestrator;
+    let identity = Arc::new(Identity::from_files(&o.cert, &o.key).context("loading orchestrator identity")?);
+    let roots = TrustAnchors::from_file(&o.ca).context("loading CA")?;
+
+    // Private: the audit log and registry describe everything this user ran.
+    let state = cfg.state_dir().map_err(anyhow::Error::msg)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)
+        .with_context(|| format!("creating {}", state.display()))?;
+    let store = Store::open(&state.join("swarmux.db")).context("opening the session registry")?;
+    let audit = Audit::open(&state.join("audit.log"), &o.name).context("opening the audit log")?;
+
+    // The terminal belongs to the interface, so diagnostics go to a file.
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(state.join("swarmux.log"))?;
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log))
+        .init();
+
+    let (swarm, events) = Swarm::connect(&cfg, identity, roots, SupervisorOptions::default(), store, audit);
+    tui::run(swarm, events).await?;
+    println!("Detached. Sessions keep running on their nodes; run swarmux again to return to them.");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let Some(command) = args.command else {
+        return interface(&args.config).await;
+    };
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
-    match Args::parse().command {
+    match command {
         Command::Pki { dir, command } => pki(&dir, command),
         Command::Ping { nodes, cert, key, ca } => ping(nodes, &cert, &key, &ca).await,
     }
