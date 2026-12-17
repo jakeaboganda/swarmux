@@ -425,14 +425,15 @@ fn draw_pane(frame: &mut Frame, tile: Rect, (rows, cols): (u16, u16), swarm: &Sw
     let focused = index == swarm.focus();
     let (label, color) = state_label(pane);
 
-    // With several sessions on screen, say which number reaches each.
-    let number = if ui.split == Split::Single {
-        String::new()
+    // With several sessions on screen, say which number reaches each, and
+    // leave the profile out: tiles are narrow and the state matters more.
+    let heading = if ui.split == Split::Single {
+        format!(" {} @ {} · {} · ", pane.name, node.name, pane.profile)
     } else {
-        format!("{} ", index + 1)
+        format!(" {} {} @ {} · ", index + 1, pane.name, node.name)
     };
     let title = Line::from(vec![
-        Span::raw(format!(" {number}{} @ {} · {} · ", pane.name, node.name, pane.profile)),
+        Span::raw(heading),
         Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
     ]);
