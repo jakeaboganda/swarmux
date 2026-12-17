@@ -1,5 +1,5 @@
-//! The terminal interface: a sidebar of nodes and sessions, the focused
-//! session's screen, and a status line.
+//! The terminal interface: a sidebar of nodes and sessions, one or more
+//! session screens side by side, and a status line.
 
 use std::io::stdout;
 
@@ -34,11 +34,12 @@ const SIDEBAR_WIDTH: u16 = 28;
 /// Below this width the sidebar is hidden to leave room for the session.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 70;
 const PREFIX_HINT: &str =
-    "c new · n next waiting · j/k move · 1-9 jump · x kill · r respawn · d dismiss · PgUp/PgDn scroll · ? help · q quit";
+    "c new · n next waiting · j/k move · 1-9 jump · s split · m mark · b broadcast · x kill · r respawn · d dismiss · ? help · q quit";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     /// Keys go to the focused session.
+    #[default]
     Normal,
     /// `Ctrl+a` was pressed; the next key is a command.
     Prefix,
@@ -61,22 +62,77 @@ pub enum Action {
     Quit,
 }
 
+/// How many sessions are on screen at once. Every tile is the same size,
+/// because a session has one terminal size wherever it is shown.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Split {
+    #[default]
+    Single,
+    Columns,
+    Rows,
+    Grid,
+}
+
+impl Split {
+    const ALL: [Split; 4] = [Split::Single, Split::Columns, Split::Rows, Split::Grid];
+
+    fn name(self) -> &'static str {
+        match self {
+            Split::Single => "single",
+            Split::Columns => "columns",
+            Split::Rows => "rows",
+            Split::Grid => "grid",
+        }
+    }
+
+    /// Tiles down and across.
+    fn shape(self) -> (u16, u16) {
+        match self {
+            Split::Single => (1, 1),
+            Split::Columns => (1, 2),
+            Split::Rows => (2, 1),
+            Split::Grid => (2, 2),
+        }
+    }
+
+    fn tiles(self) -> usize {
+        let (down, across) = self.shape();
+        usize::from(down * across)
+    }
+
+    fn next(self) -> Split {
+        let at = Split::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Split::ALL[(at + 1) % Split::ALL.len()]
+    }
+
+    /// The sessions on screen: the group of `tiles()` that holds the focus.
+    fn visible(self, focus: usize) -> std::ops::Range<usize> {
+        let first = focus - focus % self.tiles();
+        first..first + self.tiles()
+    }
+}
+
+#[derive(Default)]
 pub struct Ui {
     pub mode: Mode,
+    pub split: Split,
     /// A one-off message for the status line, cleared by the next key press.
     flash: Option<String>,
 }
 
-impl Default for Ui {
-    fn default() -> Self {
+impl Ui {
+    /// The interface as it was left by the previous run.
+    pub fn restore(swarm: &Swarm) -> Ui {
+        let saved = swarm.setting("split");
         Ui {
-            mode: Mode::Normal,
-            flash: None,
+            split: Split::ALL
+                .into_iter()
+                .find(|s| Some(s.name()) == saved.as_deref())
+                .unwrap_or_default(),
+            ..Ui::default()
         }
     }
-}
 
-impl Ui {
     pub fn on_key(&mut self, key: KeyEvent, swarm: &mut Swarm) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::Continue;
@@ -141,6 +197,13 @@ impl Ui {
             KeyCode::Char('j') | KeyCode::Down => swarm.focus_next(),
             KeyCode::Char('k') | KeyCode::Up => swarm.focus_prev(),
             KeyCode::Char(c @ '1'..='9') => swarm.focus_index(c as usize - '1' as usize),
+            KeyCode::Char('s') => {
+                self.split = self.split.next();
+                swarm.set_setting("split", self.split.name());
+                self.flash = Some(format!("layout: {}", self.split.name()));
+            }
+            KeyCode::Char('m') => swarm.toggle_mark(),
+            KeyCode::Char('b') => swarm.toggle_broadcast(),
             KeyCode::Char('x') if swarm.focused().is_some_and(Pane::is_live) => self.mode = Mode::ConfirmKill,
             KeyCode::Char('x') => self.flash = Some("session is not running".into()),
             KeyCode::Char('r') => swarm.respawn_focused(),
@@ -211,14 +274,16 @@ impl Ui {
 /// Where each part of the interface goes for a terminal of size `area`.
 pub struct Areas {
     pub sidebar: Option<Rect>,
-    /// The focused session's frame.
+    /// Everything right of the sidebar and above the status line.
     pub main: Rect,
-    /// Inside the frame: the size sessions are run at.
-    pub screen: Rect,
+    /// One frame per session shown, in reading order.
+    pub tiles: Vec<Rect>,
+    /// Rows and columns inside a frame: the size sessions are run at.
+    pub screen: (u16, u16),
     pub status: Rect,
 }
 
-pub fn areas(area: Rect) -> Areas {
+pub fn areas(area: Rect, split: Split) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let (sidebar, main) = if area.width >= MIN_WIDTH_FOR_SIDEBAR {
         let [sidebar, main] = Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
@@ -226,10 +291,23 @@ pub fn areas(area: Rect) -> Areas {
     } else {
         (None, body)
     };
-    let screen = Block::bordered().inner(main);
+    let (down, across) = split.shape();
+    let even = |n: u16| vec![Constraint::Ratio(1, u32::from(n)); usize::from(n)];
+    let tiles: Vec<Rect> = Layout::vertical(even(down))
+        .split(main)
+        .iter()
+        .flat_map(|row| Layout::horizontal(even(across)).split(*row).to_vec())
+        .collect();
+    // Rounding can leave tiles a cell apart; sessions get the smallest.
+    let inner = |tile: &Rect| Block::bordered().inner(*tile);
+    let screen = (
+        tiles.iter().map(|t| inner(t).height).min().unwrap_or(0),
+        tiles.iter().map(|t| inner(t).width).min().unwrap_or(0),
+    );
     Areas {
         sidebar,
         main,
+        tiles,
         screen,
         status,
     }
@@ -264,7 +342,7 @@ fn sidebar_label(pane: &Pane, node_online: bool) -> (String, Color) {
 }
 
 pub fn draw(frame: &mut Frame, swarm: &Swarm, ui: &Ui) {
-    let areas = areas(frame.area());
+    let areas = areas(frame.area(), ui.split);
     if let Some(sidebar) = areas.sidebar {
         draw_sidebar(frame, sidebar, swarm);
     }
@@ -299,8 +377,9 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, swarm: &Swarm) {
             if !node.online {
                 style = style.add_modifier(Modifier::DIM);
             }
+            let mark = if pane.marked { '*' } else { ' ' };
             lines.push(Line::from(vec![
-                Span::styled(format!(" {:>2} {} ", pane_index + 1, pane.name), style),
+                Span::styled(format!("{mark}{:>2} {} ", pane_index + 1, pane.name), style),
                 Span::styled(label, Style::new().fg(color)),
             ]));
         }
@@ -321,23 +400,50 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, swarm: &Swarm) {
 }
 
 fn draw_main(frame: &mut Frame, areas: &Areas, swarm: &Swarm, ui: &Ui) {
-    let Some(pane) = swarm.focused() else {
+    if swarm.panes().is_empty() {
         let hint = Paragraph::new("No sessions yet. Press Ctrl+a then c to start one.")
             .block(Block::bordered())
             .centered();
         frame.render_widget(hint, areas.main);
         return;
-    };
+    }
+    for (tile, index) in areas.tiles.iter().zip(ui.split.visible(swarm.focus())) {
+        if index < swarm.panes().len() {
+            draw_pane(frame, *tile, areas.screen, swarm, ui, index);
+        } else {
+            let empty = Block::bordered().border_style(Style::new().add_modifier(Modifier::DIM));
+            frame.render_widget(empty, *tile);
+        }
+    }
+}
+
+/// One session in its frame.
+fn draw_pane(frame: &mut Frame, tile: Rect, (rows, cols): (u16, u16), swarm: &Swarm, ui: &Ui, index: usize) {
+    let pane = &swarm.panes()[index];
     let node = &swarm.nodes()[pane.node];
-    let online = swarm.pane_online(swarm.focus());
+    let online = swarm.pane_online(index);
+    let focused = index == swarm.focus();
     let (label, color) = state_label(pane);
 
+    // With several sessions on screen, say which number reaches each.
+    let number = if ui.split == Split::Single {
+        String::new()
+    } else {
+        format!("{} ", index + 1)
+    };
     let title = Line::from(vec![
-        Span::raw(format!(" {} @ {} · {} · ", pane.name, node.name, pane.profile)),
+        Span::raw(format!(" {number}{} @ {} · {} · ", pane.name, node.name, pane.profile)),
         Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
     ]);
     let mut block = Block::bordered().title(title);
+    if ui.split != Split::Single {
+        block = block.border_style(if focused {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
+        });
+    }
     let badge = Style::new()
         .fg(Color::White)
         .bg(Color::Red)
@@ -355,26 +461,29 @@ fn draw_main(frame: &mut Frame, areas: &Areas, swarm: &Swarm, ui: &Ui) {
             block = block
                 .title_bottom(Line::from(format!(" {} bytes of input queued ", pane.queued_bytes())).right_aligned());
         }
+    } else if swarm.broadcasting() && swarm.broadcast_targets().contains(&index) {
+        block = block.title(Line::from(Span::styled(" BROADCAST ", badge)).right_aligned());
     }
     let scrolled = pane.parser.screen().scrollback();
     if scrolled > 0 {
         block = block.title_bottom(Line::from(format!(" scrolled back {scrolled} lines ")));
     }
-    frame.render_widget(block, areas.main);
+    let inner = block.inner(tile);
+    frame.render_widget(block, tile);
+    let area = Rect {
+        height: inner.height.min(rows),
+        width: inner.width.min(cols),
+        ..inner
+    };
 
     // Stale content is dimmed so it is never mistaken for a live screen.
-    render_screen(
-        pane.parser.screen(),
-        areas.screen,
-        frame.buffer_mut(),
-        !online && !ended,
-    );
+    render_screen(pane.parser.screen(), area, frame.buffer_mut(), !online && !ended);
 
     let screen = pane.parser.screen();
-    if ui.mode == Mode::Normal && online && pane.is_live() && !screen.hide_cursor() && scrolled == 0 {
+    if focused && ui.mode == Mode::Normal && online && pane.is_live() && !screen.hide_cursor() && scrolled == 0 {
         let (row, col) = screen.cursor_position();
-        if row < areas.screen.height && col < areas.screen.width {
-            frame.set_cursor_position((areas.screen.x + col, areas.screen.y + row));
+        if row < area.height && col < area.width {
+            frame.set_cursor_position((area.x + col, area.y + row));
         }
     }
 }
@@ -431,6 +540,17 @@ fn draw_status(frame: &mut Frame, area: Rect, swarm: &Swarm, ui: &Ui) {
         ),
         (_, Some(flash), _) => (format!(" {flash} "), warn),
         (_, None, Some(notice)) => (format!(" {notice} "), warn),
+        // Never let this go unnoticed: every key is going to several agents.
+        _ if swarm.broadcasting() => (
+            format!(
+                " BROADCAST: keys go to {} sessions · Ctrl+a b to stop ",
+                swarm.broadcast_targets().len()
+            ),
+            Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
         _ => (
             " Ctrl+a ? for help ".to_owned(),
             Style::new().add_modifier(Modifier::DIM),
@@ -491,6 +611,10 @@ fn draw_help(frame: &mut Frame) {
         "  j / k      next / previous session",
         "  1-9        jump to a session",
         "  PgUp/PgDn  scroll back / forward",
+        "  s          one, two or four sessions on screen",
+        "  m          mark the session as a broadcast target",
+        "  b          broadcast: type to all marked sessions,",
+        "             or to every session if none is marked",
         "  x          kill the session",
         "  r          respawn an ended session",
         "  d          dismiss an ended session",
@@ -522,12 +646,12 @@ async fn event_loop(
     swarm: &mut Swarm,
     node_events: &mut mpsc::Receiver<(usize, NodeEvent)>,
 ) -> std::io::Result<()> {
-    let mut ui = Ui::default();
+    let mut ui = Ui::restore(swarm);
     let mut input = EventStream::new();
     loop {
         let size = terminal.size()?;
-        let screen = areas(Rect::new(0, 0, size.width, size.height)).screen;
-        swarm.resize(screen.height, screen.width);
+        let (rows, cols) = areas(Rect::new(0, 0, size.width, size.height), ui.split).screen;
+        swarm.resize(rows, cols);
         terminal.draw(|frame| draw(frame, swarm, &ui))?;
 
         tokio::select! {
@@ -780,22 +904,22 @@ mod tests {
 
     #[test]
     fn narrow_terminals_drop_the_sidebar_and_nothing_panics_when_tiny() {
-        assert!(areas(Rect::new(0, 0, 60, 20)).sidebar.is_none());
-        let wide = areas(Rect::new(0, 0, 120, 40));
-        assert_eq!(
-            (wide.screen.width, wide.screen.height),
-            (120 - SIDEBAR_WIDTH - 2, 40 - 1 - 2)
-        );
+        assert!(areas(Rect::new(0, 0, 60, 20), Split::Single).sidebar.is_none());
+        let wide = areas(Rect::new(0, 0, 120, 40), Split::Single);
+        assert_eq!(wide.screen, (40 - 1 - 2, 120 - SIDEBAR_WIDTH - 2));
 
         let dir = tempfile::tempdir().unwrap();
         let (swarm, _wires) = two_nodes(dir.path(), "");
         for (w, h) in [(1, 1), (5, 2), (30, 3), (200, 60)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            let ui = Ui {
-                mode: Mode::Help,
-                flash: None,
-            };
-            terminal.draw(|f| draw(f, &swarm, &ui)).unwrap();
+            for split in Split::ALL {
+                let ui = Ui {
+                    mode: Mode::Help,
+                    split,
+                    flash: None,
+                };
+                terminal.draw(|f| draw(f, &swarm, &ui)).unwrap();
+            }
         }
     }
 
@@ -841,5 +965,69 @@ mod tests {
         ui.on_key(key(KeyCode::Char('n')), &mut swarm);
         assert_eq!(swarm.focus(), 1);
         assert!(render(&swarm, &ui).contains("no agent is waiting"));
+    }
+
+    #[test]
+    fn split_layouts_show_several_sessions_at_one_shared_size() {
+        // Odd sizes on purpose: tiles may differ by a cell, sessions may not.
+        for split in Split::ALL {
+            let a = areas(Rect::new(0, 0, 131, 42), split);
+            assert_eq!(a.tiles.len(), split.tiles());
+            for tile in &a.tiles {
+                let inner = Block::bordered().inner(*tile);
+                assert!(inner.height >= a.screen.0 && inner.width >= a.screen.1, "{split:?}");
+                assert!(
+                    inner.height - a.screen.0 <= 1 && inner.width - a.screen.1 <= 1,
+                    "{split:?}"
+                );
+            }
+        }
+        assert_eq!(Split::Grid.visible(5), 4..8);
+        assert_eq!(Split::Columns.visible(5), 4..6);
+        assert_eq!(Split::Single.visible(5), 5..6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = two_nodes(dir.path(), "");
+        let mut ui = Ui::restore(&swarm);
+        assert_eq!(ui.split, Split::Single);
+        ui.on_key(ctrl_a(), &mut swarm);
+        ui.on_key(key(KeyCode::Char('s')), &mut swarm);
+        assert_eq!(ui.split, Split::Columns);
+        let screen = render(&swarm, &ui);
+        assert!(
+            screen.contains("hello from a") && screen.contains("hello from b"),
+            "both sessions are visible: {screen}"
+        );
+        assert!(screen.contains("1 s1 @ a") && screen.contains("2 s2 @ b"), "{screen}");
+
+        // Keys still go to the focused session only.
+        ui.on_key(key(KeyCode::Char('z')), &mut swarm);
+        assert_eq!(wires[0].take().len(), 1);
+        assert!(wires[1].take().is_empty());
+
+        assert_eq!(Ui::restore(&swarm).split, Split::Columns, "the layout is remembered");
+    }
+
+    #[test]
+    fn broadcast_is_announced_and_types_into_every_marked_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = two_nodes(dir.path(), "");
+        let mut ui = Ui::default();
+        for keys in ['m', 'j', 'm', 'b'] {
+            ui.on_key(ctrl_a(), &mut swarm);
+            ui.on_key(key(KeyCode::Char(keys)), &mut swarm);
+        }
+        let screen = render(&swarm, &ui);
+        assert!(screen.contains("BROADCAST: keys go to 2 sessions"), "{screen}");
+        assert!(screen.contains("* 1 s1") && screen.contains("* 2 s2"), "{screen}");
+
+        ui.on_key(key(KeyCode::Char('y')), &mut swarm);
+        assert_eq!((wires[0].take().len(), wires[1].take().len()), (1, 1));
+
+        ui.on_key(ctrl_a(), &mut swarm);
+        ui.on_key(key(KeyCode::Char('b')), &mut swarm);
+        assert!(!render(&swarm, &ui).contains("BROADCAST"));
+        ui.on_key(key(KeyCode::Char('y')), &mut swarm);
+        assert_eq!((wires[0].take().len(), wires[1].take().len()), (0, 1));
     }
 }
