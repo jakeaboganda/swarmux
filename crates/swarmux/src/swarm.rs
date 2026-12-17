@@ -76,6 +76,10 @@ pub struct Pane {
     audit_buf: Vec<u8>,
     /// Some of `audit_buf` was typed while the agent was waiting for a human.
     audit_approval: bool,
+    /// `audit_buf` was typed once for this many sessions at the same time.
+    audit_broadcast: Option<usize>,
+    /// Chosen as a broadcast target.
+    pub marked: bool,
 }
 
 impl Pane {
@@ -126,6 +130,8 @@ pub struct Swarm {
     next_req: u32,
     pending: HashMap<(usize, ReqId), Pending>,
     notice: Option<String>,
+    /// Keystrokes go to every broadcast target instead of the focused pane.
+    broadcast: bool,
 }
 
 fn parser(rows: u16, cols: u16) -> vt100::Parser {
@@ -163,6 +169,7 @@ impl Swarm {
             next_req: 0,
             pending: HashMap::new(),
             notice: None,
+            broadcast: false,
         };
 
         let remembered = swarm.store.panes().unwrap_or_else(|e| {
@@ -192,6 +199,8 @@ impl Swarm {
                 queued: Vec::new(),
                 audit_buf: Vec::new(),
                 audit_approval: false,
+                audit_broadcast: None,
+                marked: false,
             });
         }
         swarm
@@ -348,6 +357,8 @@ impl Swarm {
             queued: Vec::new(),
             audit_buf: Vec::new(),
             audit_approval: false,
+            audit_broadcast: None,
+            marked: false,
         }
     }
 
@@ -604,8 +615,71 @@ impl Swarm {
         );
     }
 
-    /// Send keystrokes to the focused pane, subject to the offline policy.
+    /// Whether keystrokes currently go to several sessions at once.
+    pub fn broadcasting(&self) -> bool {
+        self.broadcast
+    }
+
+    /// The panes a broadcast reaches right now: the marked ones, or every
+    /// pane if none is marked, less any that is not running or not reachable.
+    pub fn broadcast_targets(&self) -> Vec<usize> {
+        let any_marked = self.panes.iter().any(|p| p.marked);
+        (0..self.panes.len())
+            .filter(|&i| !any_marked || self.panes[i].marked)
+            .filter(|&i| self.panes[i].is_live() && self.pane_online(i))
+            .collect()
+    }
+
+    /// Mark or unmark the focused pane as a broadcast target.
+    pub fn toggle_mark(&mut self) {
+        if let Some(pane) = self.panes.get_mut(self.focus) {
+            pane.marked = !pane.marked;
+        }
+    }
+
+    pub fn toggle_broadcast(&mut self) {
+        // Keep what was typed to one session apart from what went to many.
+        for index in 0..self.panes.len() {
+            self.flush_input_audit(index);
+        }
+        self.broadcast = !self.broadcast;
+    }
+
+    /// Send the same keystrokes to every broadcast target. Sessions that are
+    /// unreachable are skipped, never queued: by the time they return, what
+    /// they show may have nothing to do with what was typed.
+    fn broadcast_input(&mut self, bytes: &[u8]) -> InputOutcome {
+        let targets = self.broadcast_targets();
+        let mut sent = false;
+        for &index in &targets {
+            let pane = &mut self.panes[index];
+            let (node, session) = (pane.node, pane.session);
+            pane.parser.screen_mut().set_scrollback(0);
+            if self.send(
+                node,
+                ClientMsg::Stdin {
+                    session,
+                    data: bytes.to_vec(),
+                },
+            ) {
+                self.panes[index].audit_broadcast = Some(targets.len());
+                self.note_input(index, bytes);
+                sent = true;
+            }
+        }
+        if sent {
+            InputOutcome::Sent
+        } else {
+            InputOutcome::Dropped("broadcast: no running, reachable session to send to")
+        }
+    }
+
+    /// Send keystrokes to the focused pane, subject to the offline policy, or
+    /// to every broadcast target while broadcasting.
     pub fn input(&mut self, bytes: &[u8]) -> InputOutcome {
+        if self.broadcast {
+            return self.broadcast_input(bytes);
+        }
         let index = self.focus;
         let Some(pane) = self.panes.get_mut(index) else {
             return InputOutcome::Dropped("no session selected");
@@ -657,16 +731,25 @@ impl Swarm {
             return;
         }
         let bytes = std::mem::take(&mut pane.audit_buf);
-        let action = if std::mem::take(&mut pane.audit_approval) {
-            "approval"
-        } else {
-            "input"
+        let approval = std::mem::take(&mut pane.audit_approval);
+        let broadcast = pane.audit_broadcast.take();
+        let action = match (broadcast, approval) {
+            (Some(_), _) => "broadcast",
+            (None, true) => "approval",
+            (None, false) => "input",
         };
         let (node, session) = (pane.node, pane.session);
-        let detail = match self.audit_input {
-            AuditInput::Metadata => json!({"bytes": bytes.len()}),
-            AuditInput::Full => json!({"bytes": bytes.len(), "text": String::from_utf8_lossy(&bytes)}),
-        };
+        let mut detail = json!({"bytes": bytes.len()});
+        if self.audit_input == AuditInput::Full {
+            detail["text"] = json!(String::from_utf8_lossy(&bytes));
+        }
+        if let Some(targets) = broadcast {
+            // One entry per session reached; this ties them together.
+            detail["targets"] = json!(targets);
+            if approval {
+                detail["approval"] = json!(true);
+            }
+        }
         self.audit(action, node, Some(session), detail);
     }
 
@@ -800,6 +883,15 @@ impl Swarm {
                 );
             }
         }
+    }
+
+    /// A small interface setting remembered across restarts.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.store.ui(key).ok().flatten()
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) {
+        let _ = self.store.set_ui(key, value);
     }
 
     /// Write out anything still buffered. Call before exiting.
@@ -1312,5 +1404,95 @@ mod tests {
         assert_eq!(lines[1]["node"], "a");
         assert_eq!(lines[1]["session"], SessionId(1).to_string());
         assert_eq!(lines[1]["bytes"], 2);
+    }
+
+    #[test]
+    fn broadcast_reaches_every_reachable_live_session_and_is_audited_per_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = swarm_at(dir.path(), &config("audit_input='full'"));
+        connect(
+            &mut swarm,
+            &wires[0],
+            0,
+            vec![
+                info(1, SessionStatus::Live),
+                info(3, SessionStatus::Exited { code: Some(0) }),
+            ],
+        );
+        connect(&mut swarm, &wires[1], 1, vec![info(2, SessionStatus::Live)]);
+        for w in &wires {
+            w.take();
+        }
+        set_state(&mut swarm, 1, 2, AgentState::Waiting);
+
+        swarm.toggle_broadcast();
+        assert_eq!(swarm.broadcast_targets().len(), 2, "the ended session is not a target");
+        assert_eq!(swarm.input(b"git pull\r"), InputOutcome::Sent);
+        for (wire, id) in [(&wires[0], 1), (&wires[1], 2)] {
+            let sent = wire.take();
+            assert!(
+                matches!(sent.as_slice(), [ClientMsg::Stdin { session, data }] if session.0 == id && data == b"git pull\r"),
+                "{sent:?}"
+            );
+        }
+
+        swarm.toggle_broadcast();
+        swarm.input(b"x\r");
+        assert!(wires[1].take().is_empty(), "broadcast is off: only the focused pane");
+        assert_eq!(wires[0].take().len(), 1);
+
+        let lines = audit_lines(dir.path());
+        let got: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|l| (l["action"].as_str().unwrap(), l["node"].as_str().unwrap()))
+            .collect();
+        assert_eq!(got, [("broadcast", "a"), ("broadcast", "b"), ("input", "a")]);
+        assert_eq!(lines[0]["session"], SessionId(1).to_string());
+        assert_eq!(lines[1]["session"], SessionId(2).to_string());
+        assert_eq!(
+            (&lines[0]["targets"], &lines[0]["text"]),
+            (&json!(2), &json!("git pull\r"))
+        );
+        assert_eq!(lines[1]["approval"], true, "it answered a waiting agent");
+        assert!(lines[0].get("approval").is_none());
+    }
+
+    #[test]
+    fn broadcast_goes_only_to_marked_sessions_and_never_queues_for_offline_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut swarm, wires) = swarm_at(dir.path(), &config("offline_input='queue'"));
+        connect(
+            &mut swarm,
+            &wires[0],
+            0,
+            vec![info(1, SessionStatus::Live), info(3, SessionStatus::Live)],
+        );
+        connect(&mut swarm, &wires[1], 1, vec![info(2, SessionStatus::Live)]);
+        // Panes are ordered 1, 3, 2. Mark 3 (node a) and 2 (node b).
+        swarm.focus_index(1);
+        swarm.toggle_mark();
+        swarm.focus_index(2);
+        swarm.toggle_mark();
+        swarm.toggle_broadcast();
+        for w in &wires {
+            w.take();
+        }
+
+        swarm.input(b"y");
+        assert!(matches!(wires[0].take().as_slice(), [ClientMsg::Stdin { session, .. }] if session.0 == 3));
+        assert_eq!(wires[1].take().len(), 1);
+
+        disconnect(&mut swarm, 1);
+        wires[1].take();
+        assert_eq!(swarm.broadcast_targets(), [1]);
+        assert_eq!(swarm.input(b"y"), InputOutcome::Sent);
+        assert_eq!(
+            swarm.panes()[2].queued_bytes(),
+            0,
+            "a broadcast is never held for later"
+        );
+
+        disconnect(&mut swarm, 0);
+        assert!(matches!(swarm.input(b"y"), InputOutcome::Dropped(_)));
     }
 }
