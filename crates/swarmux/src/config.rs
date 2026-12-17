@@ -25,9 +25,14 @@ pub struct Orchestrator {
     /// Name announced to nodes and written to the audit log.
     #[serde(default = "default_name")]
     pub name: String,
-    pub cert: PathBuf,
-    pub key: PathBuf,
-    pub ca: PathBuf,
+    /// This orchestrator's certificate, key and CA, for nodes provisioned by
+    /// hand. Not needed when every node is set up over SSH.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub ca: Option<PathBuf>,
+    /// The SSH client used for nodes with `ssh = ...`.
+    #[serde(default = "default_ssh")]
+    pub ssh_bin: String,
     /// Holds the session registry, audit log and debug log.
     /// Defaults to `$XDG_STATE_HOME/swarmux` or `~/.local/state/swarmux`.
     pub state_dir: Option<PathBuf>,
@@ -39,6 +44,10 @@ pub struct Orchestrator {
 
 fn default_name() -> String {
     "swarmux".into()
+}
+
+fn default_ssh() -> String {
+    "ssh".into()
 }
 
 /// What happens to keystrokes aimed at a pane whose node is unreachable.
@@ -71,6 +80,31 @@ pub struct NodeConfig {
     pub name: String,
     /// `host:port`.
     pub addr: String,
+    /// Set the node up over SSH: `user@host`, or a host alias from your SSH
+    /// config. The daemon is started there with certificates that swarmux
+    /// generates, so nothing is provisioned by hand.
+    pub ssh: Option<String>,
+    /// With `ssh`: extra arguments for the SSH client, e.g. `["-p", "2222"]`.
+    #[serde(default)]
+    pub ssh_args: Vec<String>,
+    /// With `ssh`: the daemon binary on the node. Default `swarmuxd`.
+    pub remote_bin: Option<String>,
+    /// With `ssh`: the address the daemon listens on. Default: every
+    /// interface, on the port in `addr`.
+    pub listen: Option<String>,
+    /// With `ssh`: the daemon's data directory on the node.
+    /// Default `~/.local/state/swarmuxd`.
+    pub data_dir: Option<String>,
+}
+
+impl NodeConfig {
+    /// Where the bootstrapped daemon should listen.
+    pub fn listen_addr(&self) -> String {
+        self.listen.clone().unwrap_or_else(|| {
+            let port = self.addr.rsplit_once(':').map_or("7422", |(_, port)| port);
+            format!("0.0.0.0:{port}")
+        })
+    }
 }
 
 /// How to launch one kind of agent.
@@ -263,7 +297,7 @@ impl Config {
         // Paths in the file are relative to the file.
         let base = path.parent().unwrap_or(Path::new("."));
         let o = &mut cfg.orchestrator;
-        for p in [&mut o.cert, &mut o.key, &mut o.ca] {
+        for p in [&mut o.cert, &mut o.key, &mut o.ca].into_iter().flatten() {
             *p = base.join(&*p);
         }
         o.state_dir = o.state_dir.take().map(|p| base.join(p));
@@ -283,6 +317,24 @@ impl Config {
             if !seen.insert(&node.name) {
                 return Err(format!("node {:?} is listed twice", node.name));
             }
+            let ssh_only = !node.ssh_args.is_empty()
+                || node.remote_bin.is_some()
+                || node.listen.is_some()
+                || node.data_dir.is_some();
+            if node.ssh.is_none() && ssh_only {
+                return Err(format!(
+                    "node {:?}: ssh_args, remote_bin, listen and data_dir only apply together with ssh",
+                    node.name
+                ));
+            }
+            // It becomes an argument of the SSH client; it must not look like an option.
+            if node.ssh.as_ref().is_some_and(|t| t.is_empty() || t.starts_with('-')) {
+                return Err(format!("node {:?}: ssh must be a host or user@host", node.name));
+            }
+        }
+        let o = &cfg.orchestrator;
+        if cfg.nodes.iter().any(|n| n.ssh.is_none()) && (o.cert.is_none() || o.key.is_none() || o.ca.is_none()) {
+            return Err("[orchestrator] needs cert, key and ca unless every node has ssh = ...".into());
         }
         for (name, profile) in &cfg.profiles {
             if profile.command.first().is_none_or(|c| c.is_empty()) {
@@ -513,5 +565,24 @@ mod tests {
             .unwrap()
             .waiting_patterns
             .is_empty());
+    }
+
+    #[test]
+    fn ssh_nodes_need_no_certificates_and_get_a_listen_address() {
+        let cfg = Config::parse(
+            "[orchestrator]\n[[node]]\nname='n'\naddr='gpu.example:7500'\nssh='dev@gpu.example'\nssh_args=['-p','2222']\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.nodes[0].listen_addr(), "0.0.0.0:7500");
+        assert_eq!(cfg.orchestrator.ssh_bin, "ssh");
+
+        let mixed = "[orchestrator]\n[[node]]\nname='n'\naddr='h:1'\nssh='h'\n[[node]]\nname='m'\naddr='h:2'\n";
+        assert!(Config::parse(mixed).unwrap_err().contains("cert, key and ca"));
+        let stray = "[orchestrator]\ncert='c'\nkey='k'\nca='a'\n[[node]]\nname='n'\naddr='h:1'\nlisten='0.0.0.0:1'\n";
+        assert!(Config::parse(stray)
+            .unwrap_err()
+            .contains("only apply together with ssh"));
+        let option = "[orchestrator]\n[[node]]\nname='n'\naddr='h:1'\nssh='-oProxyCommand=evil'\n";
+        assert!(Config::parse(option).unwrap_err().contains("user@host"));
     }
 }

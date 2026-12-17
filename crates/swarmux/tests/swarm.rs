@@ -10,7 +10,7 @@ use swarmux::{
     audit::Audit,
     config::Config,
     store::Store,
-    swarm::{InputOutcome, PaneState, Swarm},
+    swarm::{Credentials, InputOutcome, PaneState, Swarm},
     NodeEvent, SupervisorOptions,
 };
 use swarmux_proto::{pki::Ca, SessionStatus};
@@ -57,7 +57,11 @@ fn orchestrator(cfg: &Config, ca: &Ca, state: &Path) -> (Swarm, Events) {
     let id = Arc::new(identity(&ca.issue_client("laptop", 1).unwrap()));
     let store = Store::open(&state.join("swarmux.db")).unwrap();
     let audit = Audit::open(&state.join("audit.log"), "laptop").unwrap();
-    Swarm::connect(cfg, id, roots(ca), fast_supervisor(), store, audit)
+    let creds = Credentials {
+        identity: id,
+        roots: roots(ca),
+    };
+    Swarm::connect(cfg, Some(creds), None, fast_supervisor(), store, audit)
 }
 
 /// Feed node events to the swarm until `done`, failing after `WAIT`.

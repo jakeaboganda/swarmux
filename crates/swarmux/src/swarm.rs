@@ -42,6 +42,13 @@ impl Outbound for NodeHandle {
     }
 }
 
+/// What an orchestrator presents to a node, and what it trusts in return.
+#[derive(Clone)]
+pub struct Credentials {
+    pub identity: Arc<Identity>,
+    pub roots: TrustAnchors,
+}
+
 pub struct NodeView {
     pub name: String,
     pub online: bool,
@@ -208,10 +215,13 @@ impl Swarm {
 
     /// Start a supervisor per configured node and build the control plane on
     /// top. Node events arrive on the returned receiver, tagged with the node's index.
+    ///
+    /// Nodes set up over SSH are dialled with `bootstrapped`, all others with
+    /// `configured`. Panics if the one a node needs is missing.
     pub fn connect(
         cfg: &Config,
-        identity: Arc<Identity>,
-        roots: TrustAnchors,
+        configured: Option<Credentials>,
+        bootstrapped: Option<Credentials>,
         opts: SupervisorOptions,
         store: Store,
         audit: Audit,
@@ -225,7 +235,11 @@ impl Swarm {
             };
             let mut opts = opts.clone();
             opts.link.client_name = cfg.orchestrator.name.clone();
-            let (handle, mut events) = supervise(target, identity.clone(), roots.clone(), opts);
+            let creds = if node.ssh.is_some() { &bootstrapped } else { &configured };
+            let creds = creds
+                .as_ref()
+                .unwrap_or_else(|| panic!("no credentials for node {:?}", node.name));
+            let (handle, mut events) = supervise(target, creds.identity.clone(), creds.roots.clone(), opts);
             let tx = tx.clone();
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
@@ -283,6 +297,11 @@ impl Swarm {
     /// The latest message for the status line.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// Put a message on the status line.
+    pub fn notify(&mut self, message: String) {
+        self.notice = Some(message);
     }
 
     pub fn clear_notice(&mut self) {

@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod backoff;
+pub mod bootstrap;
 pub mod config;
 pub mod keys;
 pub mod link;
