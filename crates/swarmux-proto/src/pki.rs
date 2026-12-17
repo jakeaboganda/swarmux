@@ -26,6 +26,59 @@ pub struct CertifiedKey {
     pub key_pem: String,
 }
 
+/// Everything a node daemon needs to serve one swarm: its own certificate
+/// and key, and the CA its orchestrators must chain to. Sent to a node when
+/// it is set up over SSH.
+#[derive(Clone)]
+pub struct NodeBundle {
+    pub node: CertifiedKey,
+    pub ca_pem: String,
+}
+
+impl NodeBundle {
+    /// The bundle as PEM text: node certificate, CA certificate, node key.
+    pub fn to_pem(&self) -> String {
+        let mut out = String::new();
+        for part in [&self.node.cert_pem, &self.ca_pem, &self.node.key_pem] {
+            out.push_str(part.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Parse what [`NodeBundle::to_pem`] wrote.
+    pub fn from_pem(text: &str) -> Result<NodeBundle> {
+        let bad = |what: &str| crate::Error::Protocol(format!("certificate bundle: {what}"));
+        let (mut certs, mut keys) = (Vec::new(), Vec::new());
+        let mut block: Option<(bool, String)> = None;
+        for line in text.lines() {
+            if let Some(label) = line.strip_prefix("-----BEGIN ") {
+                block = Some((label.contains("PRIVATE KEY"), String::new()));
+            }
+            let Some((is_key, body)) = block.as_mut() else { continue };
+            body.push_str(line);
+            body.push('\n');
+            // A complete closing line, so a cut-off bundle is never accepted.
+            if line.starts_with("-----END ") && line.ends_with("-----") {
+                let (is_key, body) = (*is_key, std::mem::take(body));
+                if is_key { &mut keys } else { &mut certs }.push(body);
+                block = None;
+            }
+        }
+        if block.is_some() {
+            return Err(bad("ends in the middle of a block"));
+        }
+        let [cert_pem, ca_pem]: [String; 2] = certs
+            .try_into()
+            .map_err(|_| bad("expected a node certificate followed by a CA certificate"))?;
+        let [key_pem]: [String; 1] = keys.try_into().map_err(|_| bad("expected exactly one private key"))?;
+        Ok(NodeBundle {
+            node: CertifiedKey { cert_pem, key_pem },
+            ca_pem,
+        })
+    }
+}
+
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     cert_pem: String,
@@ -136,5 +189,24 @@ mod tests {
         let client_id = crate::tls::Identity::from_pem(&client.cert_pem, &client.key_pem).unwrap();
         crate::tls::server_config(&node_id, &roots).unwrap();
         crate::tls::client_config(Some(&client_id), &roots).unwrap();
+    }
+
+    #[test]
+    fn a_node_bundle_survives_the_trip_and_truncation_is_caught() {
+        let ca = Ca::generate("swarm").unwrap();
+        let bundle = NodeBundle {
+            node: ca.issue_node("node-a", 30).unwrap(),
+            ca_pem: ca.cert_pem().to_owned(),
+        };
+        let text = bundle.to_pem();
+        let back = NodeBundle::from_pem(&text).unwrap();
+        assert_eq!(back.node.cert_pem.trim(), bundle.node.cert_pem.trim());
+        assert_eq!(back.node.key_pem.trim(), bundle.node.key_pem.trim());
+        assert_eq!(back.ca_pem.trim(), bundle.ca_pem.trim());
+        crate::tls::Identity::from_pem(&back.node.cert_pem, &back.node.key_pem).unwrap();
+
+        assert!(NodeBundle::from_pem(&text[..text.len() / 2]).is_err());
+        assert!(NodeBundle::from_pem(&text[..text.len() - 10]).is_err());
+        assert!(NodeBundle::from_pem("").is_err());
     }
 }
