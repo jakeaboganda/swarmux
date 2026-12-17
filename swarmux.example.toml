@@ -2,6 +2,7 @@
 
 [orchestrator]
 name = "laptop"                 # announced to nodes and written to the audit log
+# Certificates made with `swarmux pki`. Only needed for nodes without ssh = ...
 cert = "pki/laptop.pem"
 key = "pki/laptop.key"
 ca = "pki/ca.pem"
@@ -16,6 +17,18 @@ addr = "10.0.0.5:7422"
 [[node]]
 name = "node-b"
 addr = "gpu-box.internal:7422"
+
+# Set up over SSH: swarmux starts the daemon there with certificates it
+# generates itself. swarmuxd must be installed on the node, and the UDP port
+# in addr must be reachable from here.
+[[node]]
+name = "node-c"
+addr = "build-box.internal:7422"
+ssh = "dev@build-box.internal"  # or a Host alias from ~/.ssh/config
+# ssh_args = ["-p", "2222"]
+# remote_bin = "/opt/swarmux/swarmuxd"   # default: swarmuxd on the node's PATH
+# listen = "0.0.0.0:7422"                # default: every interface, port from addr
+# data_dir = "/home/dev/swarmuxd"        # default: ~/.local/state/swarmuxd
 
 [profile.shell]
 command = ["bash"]
